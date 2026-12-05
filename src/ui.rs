@@ -845,10 +845,15 @@ fn on_tasks(msg: TasksMsg) {
         match msg.0 {
             Ok(list) => {
                 let ui_time = s.start.elapsed();
+                let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 let timing = format!(
-                    "scan {} (connect {})",
+                    "scan {} (connect {}), refreshed at {:02}:{:02}:{:02} (every {} s)",
                     ms(list.total_time),
-                    ms(list.connect_time)
+                    ms(list.connect_time),
+                    now.wHour,
+                    now.wMinute,
+                    now.wSecond,
+                    REFRESH_EVERY_MS / 1000
                 );
                 s.tasks_status = if s.first_load {
                     format!(
