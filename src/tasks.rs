@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
@@ -10,6 +11,7 @@ use windows::core::{BSTR, Result};
 
 use crate::util::{ole_date, task_result};
 
+#[derive(Clone)]
 pub struct TaskRow {
     /// Full path, e.g. `\Microsoft\Windows\Defrag\ScheduledDefrag`. This is
     /// also the `TaskName` value used in history events.
@@ -24,7 +26,8 @@ pub struct TaskRow {
 
 pub struct TaskList {
     pub rows: Vec<TaskRow>,
-    pub folders: usize,
+    /// Every folder path, sorted, starting with `\`.
+    pub folders: Vec<String>,
     pub connect_time: Duration,
     pub total_time: Duration,
 }
@@ -58,10 +61,30 @@ pub fn connect() -> Result<ITaskService> {
     }
 }
 
-fn walk(folder: &ITaskFolder, out: &mut Vec<TaskRow>, folders: &mut usize) -> Result<()> {
+fn row_from(t: &IRegisteredTask, folder: &str) -> TaskRow {
     unsafe {
-        *folders += 1;
+        TaskRow {
+            path: t
+                .Path()
+                .map(|b| b.display().to_string())
+                .unwrap_or_default(),
+            name: t
+                .Name()
+                .map(|b| b.display().to_string())
+                .unwrap_or_default(),
+            folder: folder.to_string(),
+            state: t.State().map(state_name).unwrap_or("Unknown"),
+            last_run: t.LastRunTime().map(ole_date).unwrap_or_default(),
+            last_result: t.LastTaskResult().map(task_result).unwrap_or_default(),
+            next_run: t.NextRunTime().map(ole_date).unwrap_or_default(),
+        }
+    }
+}
+
+fn walk(folder: &ITaskFolder, out: &mut Vec<TaskRow>, folders: &mut Vec<String>) -> Result<()> {
+    unsafe {
         let folder_path = folder.Path()?.display().to_string();
+        folders.push(folder_path.clone());
         let tasks = folder.GetTasks(TASK_ENUM_HIDDEN.0)?;
         let n = tasks.Count()?;
         out.reserve(n as usize);
@@ -70,21 +93,7 @@ fn walk(folder: &ITaskFolder, out: &mut Vec<TaskRow>, folders: &mut usize) -> Re
             let Ok(t) = tasks.get_Item(&variant_i32(i)) else {
                 continue;
             };
-            out.push(TaskRow {
-                path: t
-                    .Path()
-                    .map(|b| b.display().to_string())
-                    .unwrap_or_default(),
-                name: t
-                    .Name()
-                    .map(|b| b.display().to_string())
-                    .unwrap_or_default(),
-                folder: folder_path.clone(),
-                state: t.State().map(state_name).unwrap_or("Unknown"),
-                last_run: t.LastRunTime().map(ole_date).unwrap_or_default(),
-                last_result: t.LastTaskResult().map(task_result).unwrap_or_default(),
-                next_run: t.NextRunTime().map(ole_date).unwrap_or_default(),
-            });
+            out.push(row_from(&t, &folder_path));
         }
         let subs = folder.GetFolders(0)?;
         for i in 1..=subs.Count()? {
@@ -102,13 +111,77 @@ pub fn list_all() -> Result<TaskList> {
     let connect_time = t0.elapsed();
     let root = unsafe { svc.GetFolder(&BSTR::from("\\"))? };
     let mut rows = Vec::new();
-    let mut folders = 0;
+    let mut folders = Vec::new();
     walk(&root, &mut rows, &mut folders)?;
     rows.sort_by_key(|r| r.path.to_lowercase());
+    folders.sort_by_key(|f| f.to_lowercase());
     Ok(TaskList {
         rows,
         folders,
         connect_time,
         total_time: t0.elapsed(),
     })
+}
+
+/// Splits `\\A\\B\\Task` into (`\\A\\B`, `Task`); root tasks give (`\\`, `Task`).
+pub fn split_path(path: &str) -> (&str, &str) {
+    match path.rfind('\\') {
+        Some(0) | None => ("\\", path.trim_start_matches('\\')),
+        Some(i) => (&path[..i], &path[i + 1..]),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Run,
+    End,
+    Enable,
+    Disable,
+    Delete,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Run => "Run",
+            Action::End => "End",
+            Action::Enable => "Enable",
+            Action::Disable => "Disable",
+            Action::Delete => "Delete",
+        }
+    }
+}
+
+fn get_task(svc: &ITaskService, path: &str) -> Result<IRegisteredTask> {
+    let (folder, name) = split_path(path);
+    unsafe {
+        svc.GetFolder(&BSTR::from(folder))?
+            .GetTask(&BSTR::from(name))
+    }
+}
+
+/// Re-reads one task, e.g. after an action. `Ok(None)` if it no longer exists.
+pub fn read_task(svc: &ITaskService, path: &str) -> Result<Option<TaskRow>> {
+    match get_task(svc, path) {
+        Ok(t) => Ok(Some(row_from(&t, split_path(path).0))),
+        // ERROR_FILE_NOT_FOUND as an HRESULT: the task was deleted.
+        Err(e) if e.code().0 as u32 == 0x80070002 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn apply(svc: &ITaskService, path: &str, action: Action) -> Result<()> {
+    unsafe {
+        match action {
+            Action::Delete => {
+                let (folder, name) = split_path(path);
+                svc.GetFolder(&BSTR::from(folder))?
+                    .DeleteTask(&BSTR::from(name), 0)
+            }
+            Action::Run => get_task(svc, path)?.Run(&VARIANT::default()).map(|_| ()),
+            Action::End => get_task(svc, path)?.Stop(0),
+            Action::Enable => get_task(svc, path)?.SetEnabled(VARIANT_TRUE),
+            Action::Disable => get_task(svc, path)?.SetEnabled(VARIANT_FALSE),
+        }
+    }
 }

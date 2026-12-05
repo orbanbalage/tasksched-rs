@@ -20,7 +20,7 @@ pub fn run() -> windows::core::Result<()> {
     say!(
         "tasks: {} in {} folders; connect {}, full scan {}",
         list.rows.len(),
-        list.folders,
+        list.folders.len(),
         ms(list.connect_time),
         ms(list.total_time)
     );
