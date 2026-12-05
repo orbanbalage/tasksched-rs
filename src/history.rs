@@ -13,6 +13,8 @@ pub const PAGE: usize = 256;
 
 #[derive(Clone)]
 pub struct HistEvent {
+    /// Event log record number; grows with every new event in the channel.
+    pub record_id: u64,
     pub time: String,
     pub id: u16,
     pub level: &'static str,
@@ -82,26 +84,35 @@ impl Drop for Handle {
     }
 }
 
-/// XPath for one task's events, or the whole channel for `None`.
-fn xpath(task_path: Option<&str>) -> String {
-    match task_path {
-        None => "*".into(),
-        Some(p) => {
-            // XPath 1.0 has no escapes: pick whichever quote is not in the path.
-            let q = if p.contains('\'') { '"' } else { '\'' };
-            format!("*[EventData[Data[@Name='TaskName']={q}{p}{q}]]")
-        }
+/// XPath for one task's events (or the whole channel for `None`), optionally
+/// only events newer than record `after`.
+fn xpath(task_path: Option<&str>, after: Option<u64>) -> String {
+    let mut conds = Vec::new();
+    if let Some(n) = after {
+        conds.push(format!("System[EventRecordID>{n}]"));
+    }
+    if let Some(p) = task_path {
+        // XPath 1.0 has no escapes: pick whichever quote is not in the path.
+        let q = if p.contains('\'') { '"' } else { '\'' };
+        conds.push(format!("EventData[Data[@Name='TaskName']={q}{p}{q}]"));
+    }
+    if conds.is_empty() {
+        "*".into()
+    } else {
+        format!("*[{}]", conds.join(" and "))
     }
 }
 
 /// Streams events newest-first. `on_page(events, done)` is called once per
 /// page; return `false` from it to cancel. Returns the number of events read.
+/// With `after`, only events with a record number above it are returned.
 pub fn query(
     task_path: Option<&str>,
+    after: Option<u64>,
     mut on_page: impl FnMut(Vec<HistEvent>, bool) -> bool,
 ) -> Result<usize> {
     let channel = wide(CHANNEL);
-    let xp = wide(&xpath(task_path));
+    let xp = wide(&xpath(task_path, after));
     unsafe {
         let results = Handle(EvtQuery(
             None,
@@ -185,7 +196,11 @@ unsafe fn render(ctx: EVT_HANDLE, ev: EVT_HANDLE, buf: &mut Vec<u64>) -> Option<
         let ft = get(EvtSystemTimeCreated)
             .map(|v| v.Anonymous.FileTimeVal)
             .unwrap_or(0);
+        let record_id = get(EvtSystemEventRecordId)
+            .map(|v| v.Anonymous.UInt64Val)
+            .unwrap_or(0);
         Some(HistEvent {
+            record_id,
             time: filetime_local(ft),
             id,
             level: level_name(level),

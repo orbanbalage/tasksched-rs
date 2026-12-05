@@ -67,8 +67,13 @@ struct ActionMsg {
     /// Fresh row after the action; `None` if the task is gone.
     result: Result<Option<TaskRow>, String>,
 }
+/// (generation, task path or all, only events newer than this record).
+type HistReq = (u64, Option<String>, Option<u64>);
+
 struct HistMsg {
     generation: u64,
+    /// True for a background refresh: `events` are new ones to put on top.
+    newer: bool,
     events: Vec<HistEvent>,
     done: bool,
     elapsed: Duration,
@@ -107,7 +112,11 @@ struct State {
     hist_gen: u64,
     hist_path: Option<String>,
     hist_first: Option<Duration>,
-    hist_tx: Sender<(u64, Option<String>)>,
+    hist_tx: Sender<HistReq>,
+    /// Highest event record number loaded, for incremental refresh.
+    hist_max_id: u64,
+    hist_done: bool,
+    hist_refresh_pending: bool,
 
     tasks_status: String,
     hist_status: String,
@@ -325,6 +334,9 @@ pub fn run(start: Instant) {
                 hist_path: Some(String::new()), // forces the first request
                 hist_first: None,
                 hist_tx,
+                hist_max_id: 0,
+                hist_done: false,
+                hist_refresh_pending: false,
                 tasks_status: "Loading tasks…".into(),
                 hist_status: String::new(),
             })
@@ -473,18 +485,40 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
     }
 }
 
-fn history_worker(hwnd: isize, rx: Receiver<(u64, Option<String>)>) {
+fn history_worker(hwnd: isize, rx: Receiver<HistReq>) {
     while let Ok(mut req) = rx.recv() {
         // Only the newest request matters (the user may click quickly).
         while let Ok(r) = rx.try_recv() {
             req = r;
         }
-        let (generation, path) = req;
+        let (generation, path, after) = req;
         if HIST_GEN.load(Ordering::Relaxed) != generation {
             continue;
         }
         let t = Instant::now();
-        let res = history::query(path.as_deref(), |events, done| {
+        if after.is_some() {
+            // Background refresh: usually zero or a few events, send in one go.
+            let mut events = Vec::new();
+            let res = history::query(path.as_deref(), after, |page, _| {
+                events.extend(page);
+                HIST_GEN.load(Ordering::Relaxed) == generation
+            });
+            let error = res.err().map(|e| e.to_string());
+            post(
+                hwnd,
+                WM_APP_HIST,
+                Box::new(HistMsg {
+                    generation,
+                    newer: true,
+                    events,
+                    done: true,
+                    elapsed: t.elapsed(),
+                    error,
+                }),
+            );
+            continue;
+        }
+        let res = history::query(path.as_deref(), None, |events, done| {
             if HIST_GEN.load(Ordering::Relaxed) != generation {
                 return false;
             }
@@ -493,6 +527,7 @@ fn history_worker(hwnd: isize, rx: Receiver<(u64, Option<String>)>) {
                 WM_APP_HIST,
                 Box::new(HistMsg {
                     generation,
+                    newer: false,
                     events,
                     done,
                     elapsed: t.elapsed(),
@@ -508,6 +543,7 @@ fn history_worker(hwnd: isize, rx: Receiver<(u64, Option<String>)>) {
                 WM_APP_HIST,
                 Box::new(HistMsg {
                     generation,
+                    newer: false,
                     events: vec![],
                     done: true,
                     elapsed: t.elapsed(),
@@ -791,12 +827,15 @@ fn request_history(path: Option<String>) {
         s.hist_visible.clear();
         s.hist_gen = generation;
         s.hist_first = None;
+        s.hist_max_id = 0;
+        s.hist_done = false;
+        s.hist_refresh_pending = false;
         s.hist_path = path.clone();
         s.hist_status = format!(
             "History ({}): loading…",
             path.as_deref().unwrap_or("all tasks")
         );
-        let _ = s.hist_tx.send((generation, path));
+        let _ = s.hist_tx.send((generation, path, None));
         s.hist_lv
     }) else {
         return;
@@ -945,25 +984,143 @@ fn on_action(msg: ActionMsg) {
     }
 }
 
+fn hist_row(e: &HistEvent) -> HistRow {
+    let id = e.id.to_string();
+    let search = format!("{} {} {} {}", e.time, id, e.level, e.what).to_lowercase();
+    HistRow {
+        cols: [wide(&e.time), wide(&id), wide(e.level), wide(e.what)],
+        search,
+    }
+}
+
+fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Timer tick: ask for History events newer than the newest one shown.
+fn refresh_history() {
+    with_state(|s| {
+        if s.hist_done && !s.hist_refresh_pending {
+            s.hist_refresh_pending = true;
+            let _ = s
+                .hist_tx
+                .send((s.hist_gen, s.hist_path.clone(), Some(s.hist_max_id)));
+        }
+    });
+}
+
+/// Puts newly arrived events on top, keeping the selected event selected and,
+/// if the user has scrolled down, the same rows in view.
+fn on_hist_newer(msg: HistMsg) {
+    let r = with_state(|s| {
+        if msg.generation != s.hist_gen {
+            return None;
+        }
+        s.hist_refresh_pending = false;
+        if msg.error.is_some() {
+            return None;
+        }
+        if let Some(m) = msg.events.iter().map(|e| e.record_id).max() {
+            s.hist_max_id = s.hist_max_id.max(m);
+        }
+        let mut rows: Vec<HistRow> = msg.events.iter().map(hist_row).collect();
+        let added_visible = rows
+            .iter()
+            .filter(|r| s.hist_filter.is_empty() || r.search.contains(s.hist_filter.as_str()))
+            .count();
+        if !rows.is_empty() {
+            rows.append(&mut s.hist);
+            s.hist = rows;
+            let f = &s.hist_filter;
+            s.hist_visible = (0..s.hist.len())
+                .filter(|&i| f.is_empty() || s.hist[i].search.contains(f.as_str()))
+                .collect();
+        }
+        s.hist_status = format!(
+            "{}, refreshed at {} (every {} s)",
+            hist_label(s),
+            clock(),
+            REFRESH_EVERY_MS / 1000
+        );
+        Some((s.hist_lv, s.hist_visible.len(), added_visible))
+    })
+    .flatten();
+    let Some((lv, n, added)) = r else { return };
+    if added > 0 {
+        unsafe {
+            let sel = SendMessageW(
+                lv,
+                LVM_GETNEXTITEM,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(LVNI_SELECTED as isize)),
+            )
+            .0;
+            let top = SendMessageW(lv, LVM_GETTOPINDEX, None, None).0;
+            SendMessageW(
+                lv,
+                LVM_SETITEMCOUNT,
+                Some(WPARAM(n)),
+                Some(LPARAM(LVSICF_NOSCROLL as isize)),
+            );
+            if sel >= 0 {
+                let mut item = LVITEMW {
+                    stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+                    ..Default::default()
+                };
+                item.state = item.stateMask;
+                SendMessageW(
+                    lv,
+                    LVM_SETITEMSTATE,
+                    Some(WPARAM(sel as usize + added)),
+                    Some(LPARAM(&item as *const _ as isize)),
+                );
+            }
+            if top > 0 {
+                // Scrolled down: shift the view so the same rows stay put.
+                let mut rc = RECT {
+                    left: LVIR_BOUNDS as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    lv,
+                    LVM_GETITEMRECT,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut rc as *mut _ as isize)),
+                );
+                let dy = (rc.bottom - rc.top) * added as i32;
+                SendMessageW(lv, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
+            }
+            let _ = InvalidateRect(Some(lv), None, false);
+        }
+    }
+    refresh_status();
+}
+
 fn on_hist(msg: HistMsg) {
+    if msg.newer {
+        on_hist_newer(msg);
+        return;
+    }
     let r = with_state(|s| {
         if msg.generation != s.hist_gen {
             return None; // stale page from an earlier selection
         }
         if let Some(e) = &msg.error {
+            // Keep refreshing: History may get enabled while we are open.
+            s.hist_done = true;
             s.hist_status = format!("History: {e}");
             return Some((s.hist_lv, s.hist_visible.len()));
         }
         if s.hist_first.is_none() {
             s.hist_first = Some(msg.elapsed);
         }
+        if msg.done {
+            s.hist_done = true;
+        }
         for e in msg.events {
-            let id = e.id.to_string();
-            let search = format!("{} {} {} {}", e.time, id, e.level, e.what).to_lowercase();
-            let row = HistRow {
-                cols: [wide(&e.time), wide(&id), wide(e.level), wide(e.what)],
-                search,
-            };
+            s.hist_max_id = s.hist_max_id.max(e.record_id);
+            let row = hist_row(&e);
             if s.hist_filter.is_empty() || row.search.contains(s.hist_filter.as_str()) {
                 s.hist_visible.push(s.hist.len());
             }
@@ -1159,6 +1316,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_TIMER if wparam.0 == TIMER_REFRESH => {
                 reload();
+                refresh_history();
                 LRESULT(0)
             }
             WM_APP_TASKS => {

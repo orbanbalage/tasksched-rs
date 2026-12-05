@@ -11,6 +11,7 @@ Requires Windows 10 or 11.
 - History is the `Microsoft-Windows-TaskScheduler/Operational` event log. It is read newest first, 256 events per page, on a second background thread. Clicking another task cancels the old query.
 - Run, end, enable, disable and delete also run on the background Task Scheduler thread; the row updates when the service answers.
 - The task list refreshes itself every 5 seconds in the background, keeping your selection and scroll position.
+- History refreshes every 5 seconds too. It only asks the event log for events newer than the newest one shown, so a refresh costs almost nothing, and new events appear on top without moving the rows you are looking at.
 - The History filter runs over the rows already loaded, so it updates as you type.
 - Both lists are virtual ListViews, which only draw the visible rows.
 - The UI thread never waits on COM or the event log.
