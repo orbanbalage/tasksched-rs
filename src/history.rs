@@ -1,0 +1,195 @@
+//! Task history = the `Microsoft-Windows-TaskScheduler/Operational` event log
+//! channel. We read it with the Windows Event Log API, newest first, in pages,
+//! so the caller can show the first page immediately and cancel at any time.
+
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS};
+use windows::Win32::System::EventLog::*;
+use windows::core::Result;
+
+use crate::util::{filetime_local, wide};
+
+pub const CHANNEL: &str = "Microsoft-Windows-TaskScheduler/Operational";
+pub const PAGE: usize = 256;
+
+#[derive(Clone)]
+pub struct HistEvent {
+    pub time: String,
+    pub id: u16,
+    pub level: &'static str,
+    pub what: &'static str,
+}
+
+/// Short names for the common Task Scheduler event IDs (the stock UI's
+/// "Task Category" column). Unknown IDs show the number only.
+pub fn event_name(id: u16) -> &'static str {
+    match id {
+        100 => "Task started",
+        101 => "Task start failed",
+        102 => "Task completed",
+        103 => "Action start failed",
+        106 => "Task registered",
+        107 => "Task triggered on scheduler",
+        108 => "Task triggered on event",
+        109 => "Task triggered by registration",
+        110 => "Task triggered by user",
+        111 => "Task terminated",
+        114 => "Missed task started",
+        118 => "Task triggered by computer startup",
+        119 => "Task triggered on logon",
+        129 => "Created task process",
+        140 => "Task registration updated",
+        141 => "Task registration deleted",
+        142 => "Task disabled",
+        200 => "Action started",
+        201 => "Action completed",
+        202 => "Action failed",
+        203 => "Action failed to start",
+        301 => "Task engine properly shut down",
+        310 => "Task engine process started",
+        311 => "Task engine failed to start",
+        314 => "Task engine idle",
+        317 => "Task engine started",
+        318 => "Task engine properly shut down",
+        319 => "Task engine received message to start task",
+        322 => "Launch request ignored, instance already running",
+        325 => "Launch request queued",
+        329 => "Task stopping due to timeout reached",
+        330 => "Task stopping due to user request",
+        332 => "Launch condition not met, user not logged-on",
+        _ => "",
+    }
+}
+
+fn level_name(l: u8) -> &'static str {
+    match l {
+        1 => "Critical",
+        2 => "Error",
+        3 => "Warning",
+        4 | 0 => "Information",
+        5 => "Verbose",
+        _ => "Other",
+    }
+}
+
+struct Handle(EVT_HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = EvtClose(self.0);
+            }
+        }
+    }
+}
+
+/// XPath for one task's events, or the whole channel for `None`.
+fn xpath(task_path: Option<&str>) -> String {
+    match task_path {
+        None => "*".into(),
+        Some(p) => {
+            // XPath 1.0 has no escapes: pick whichever quote is not in the path.
+            let q = if p.contains('\'') { '"' } else { '\'' };
+            format!("*[EventData[Data[@Name='TaskName']={q}{p}{q}]]")
+        }
+    }
+}
+
+/// Streams events newest-first. `on_page(events, done)` is called once per
+/// page; return `false` from it to cancel. Returns the number of events read.
+pub fn query(
+    task_path: Option<&str>,
+    mut on_page: impl FnMut(Vec<HistEvent>, bool) -> bool,
+) -> Result<usize> {
+    let channel = wide(CHANNEL);
+    let xp = wide(&xpath(task_path));
+    unsafe {
+        let results = Handle(EvtQuery(
+            None,
+            windows::core::PCWSTR(channel.as_ptr()),
+            windows::core::PCWSTR(xp.as_ptr()),
+            EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
+        )?);
+        let ctx = Handle(EvtCreateRenderContext(None, EvtRenderContextSystem.0)?);
+
+        // EVT_VARIANT array; u64 storage keeps it 8-byte aligned.
+        let mut buf: Vec<u64> = vec![0; 512];
+        let mut handles = [0isize; PAGE];
+        let mut total = 0usize;
+        let mut page = Vec::with_capacity(PAGE);
+
+        loop {
+            let mut returned = 0u32;
+            let more = match EvtNext(results.0, &mut handles, u32::MAX, 0, &mut returned) {
+                Ok(()) => true,
+                Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => false,
+                Err(e) => return Err(e),
+            };
+            for &h in &handles[..returned as usize] {
+                let ev = Handle(EVT_HANDLE(h));
+                if let Some(e) = render(ctx.0, ev.0, &mut buf) {
+                    page.push(e);
+                }
+            }
+            total += returned as usize;
+            let done = !more;
+            if !page.is_empty() || done {
+                let keep_going =
+                    on_page(std::mem::replace(&mut page, Vec::with_capacity(PAGE)), done);
+                if !keep_going {
+                    return Ok(total);
+                }
+            }
+            if done {
+                return Ok(total);
+            }
+        }
+    }
+}
+
+unsafe fn render(ctx: EVT_HANDLE, ev: EVT_HANDLE, buf: &mut Vec<u64>) -> Option<HistEvent> {
+    let mut used = 0u32;
+    let mut count = 0u32;
+    unsafe {
+        let mut r = EvtRender(
+            Some(ctx),
+            ev,
+            EvtRenderEventValues.0,
+            (buf.len() * 8) as u32,
+            Some(buf.as_mut_ptr().cast()),
+            &mut used,
+            &mut count,
+        );
+        if let Err(e) = &r
+            && e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()
+        {
+            buf.resize((used as usize).div_ceil(8), 0);
+            r = EvtRender(
+                Some(ctx),
+                ev,
+                EvtRenderEventValues.0,
+                (buf.len() * 8) as u32,
+                Some(buf.as_mut_ptr().cast()),
+                &mut used,
+                &mut count,
+            );
+        }
+        r.ok()?;
+        let vals = std::slice::from_raw_parts(buf.as_ptr() as *const EVT_VARIANT, count as usize);
+        let get = |id: EVT_SYSTEM_PROPERTY_ID| vals.get(id.0 as usize);
+        let id = get(EvtSystemEventID)
+            .map(|v| v.Anonymous.UInt16Val)
+            .unwrap_or(0);
+        let level = get(EvtSystemLevel)
+            .map(|v| v.Anonymous.ByteVal)
+            .unwrap_or(0);
+        let ft = get(EvtSystemTimeCreated)
+            .map(|v| v.Anonymous.FileTimeVal)
+            .unwrap_or(0);
+        Some(HistEvent {
+            time: filetime_local(ft),
+            id,
+            level: level_name(level),
+            what: event_name(id),
+        })
+    }
+}
