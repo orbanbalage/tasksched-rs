@@ -32,7 +32,7 @@ pub struct TaskList {
     pub total_time: Duration,
 }
 
-fn variant_i32(v: i32) -> VARIANT {
+pub fn variant_i32(v: i32) -> VARIANT {
     let mut var = VARIANT::default();
     unsafe {
         let inner = &mut *var.Anonymous.Anonymous;

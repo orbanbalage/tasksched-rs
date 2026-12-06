@@ -1,0 +1,1059 @@
+//! Create Task / Properties dialog: General, Triggers, Actions and Settings
+//! tabs, built from plain Win32 controls (no resource file).
+//!
+//! The dialog is modeless with its owner disabled, so the main message loop
+//! keeps running and background refreshes continue. Saving is sent to the
+//! Task Scheduler worker; the dialog stays open until the service answers, so
+//! an error never throws away the user's edits.
+
+use std::cell::RefCell;
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, SetBkColor,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, PWSTR, w};
+
+use crate::definition::{ActionSpec, NewTrigger, TaskSpec, TriggerKind, TriggerSpec, WEEKDAYS};
+use crate::util::wide;
+
+/// Hands the edited task to the worker thread to save.
+pub type SaveSender = Box<dyn Fn(Box<TaskSpec>)>;
+
+const ID_OK: u16 = 1; // IDOK: Enter
+const ID_CANCEL: u16 = 2; // IDCANCEL: Esc
+const ID_TAB: u16 = 300;
+const ID_TRIG_LIST: u16 = 310;
+const ID_TRIG_DELETE: u16 = 311;
+const ID_TRIG_KIND: u16 = 312;
+const ID_TRIG_ADD: u16 = 313;
+const ID_ACT_LIST: u16 = 320;
+const ID_ACT_DELETE: u16 = 321;
+const ID_ACT_BROWSE: u16 = 322;
+const ID_ACT_ADD: u16 = 323;
+const ID_ACT_UPDATE: u16 = 324;
+const ID_LIMIT: u16 = 330;
+
+const PAGES: [&str; 4] = ["General", "Triggers", "Actions", "Settings"];
+
+struct Dlg {
+    hwnd: HWND,
+    owner: HWND,
+    spec: TaskSpec,
+    save_tx: SaveSender,
+    /// Every control with the tab page it belongs to.
+    pages: Vec<(HWND, usize)>,
+    // General
+    name: HWND,
+    description: HWND,
+    password: HWND,
+    enabled: HWND,
+    highest: HWND,
+    hidden: HWND,
+    // Triggers
+    trig_list: HWND,
+    trig_kind: HWND,
+    trig_date: HWND,
+    trig_time: HWND,
+    trig_every: HWND,
+    trig_unit: HWND,
+    trig_days: [HWND; 7],
+    // Actions
+    act_list: HWND,
+    act_path: HWND,
+    act_args: HWND,
+    act_dir: HWND,
+    // Settings
+    allow_demand: HWND,
+    start_when_available: HWND,
+    limit: HWND,
+    limit_hours: HWND,
+    ac_only: HWND,
+    stop_on_battery: HWND,
+    wake: HWND,
+    ok: HWND,
+}
+
+thread_local! {
+    static DLG: RefCell<Option<Dlg>> = const { RefCell::new(None) };
+}
+
+fn with_dlg<R>(f: impl FnOnce(&mut Dlg) -> R) -> Option<R> {
+    DLG.with(|d| d.borrow_mut().as_mut().map(f))
+}
+
+/// The open dialog, for the main loop's `IsDialogMessage`.
+pub fn current() -> Option<HWND> {
+    with_dlg(|d| d.hwnd)
+}
+
+fn text(h: HWND) -> String {
+    unsafe {
+        let n = GetWindowTextLengthW(h).max(0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        let got = GetWindowTextW(h, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..got])
+    }
+}
+
+fn set_text(h: HWND, s: &str) {
+    let w = wide(s);
+    unsafe {
+        let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+    }
+}
+
+fn checked(h: HWND) -> bool {
+    unsafe { SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize }
+}
+
+fn set_checked(h: HWND, on: bool) {
+    let v = if on { BST_CHECKED } else { BST_UNCHECKED };
+    unsafe {
+        SendMessageW(h, BM_SETCHECK, Some(WPARAM(v.0 as usize)), None);
+    }
+}
+
+fn list_selection(lv: HWND) -> Option<usize> {
+    let i = unsafe {
+        SendMessageW(
+            lv,
+            LVM_GETNEXTITEM,
+            Some(WPARAM(usize::MAX)),
+            Some(LPARAM(LVNI_SELECTED as isize)),
+        )
+    }
+    .0;
+    (i >= 0).then_some(i as usize)
+}
+
+fn fill_list(lv: HWND, items: &[String]) {
+    unsafe {
+        SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
+        for (i, s) in items.iter().enumerate() {
+            let mut t = wide(s);
+            let item = LVITEMW {
+                mask: LVIF_TEXT,
+                iItem: i as i32,
+                pszText: PWSTR(t.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                lv,
+                LVM_INSERTITEMW,
+                None,
+                Some(LPARAM(&item as *const _ as isize)),
+            );
+        }
+    }
+}
+
+/// Builds controls at DPI-scaled positions and remembers their tab page.
+struct Builder {
+    parent: HWND,
+    font: HFONT,
+    scale: i32,
+    page: usize,
+    pages: Vec<(HWND, usize)>,
+}
+
+impl Builder {
+    fn px(&self, v: i32) -> i32 {
+        v * self.scale / 96
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make(
+        &mut self,
+        ex: WINDOW_EX_STYLE,
+        class: PCWSTR,
+        label: &str,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        id: u16,
+    ) -> HWND {
+        let t = wide(label);
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex,
+                class,
+                PCWSTR(t.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+                self.px(x),
+                self.px(y),
+                self.px(w),
+                self.px(h),
+                Some(self.parent),
+                Some(HMENU(id as usize as _)),
+                None,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !self.font.is_invalid() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(self.font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+        }
+        self.pages.push((hwnd, self.page));
+        hwnd
+    }
+
+    fn label(&mut self, s: &str, x: i32, y: i32, w: i32) -> HWND {
+        self.make(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            s,
+            0,
+            x,
+            y + 3,
+            w,
+            20,
+            0,
+        )
+    }
+
+    fn edit(&mut self, x: i32, y: i32, w: i32, extra: u32) -> HWND {
+        self.make(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            "",
+            WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | extra,
+            x,
+            y,
+            w,
+            24,
+            0,
+        )
+    }
+
+    fn check(&mut self, s: &str, x: i32, y: i32, w: i32, id: u16) -> HWND {
+        self.make(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            s,
+            WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
+            x,
+            y,
+            w,
+            22,
+            id,
+        )
+    }
+
+    fn button(&mut self, s: &str, x: i32, y: i32, w: i32, id: u16) -> HWND {
+        self.make(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            s,
+            WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            x,
+            y,
+            w,
+            26,
+            id,
+        )
+    }
+
+    fn list(&mut self, x: i32, y: i32, w: i32, h: i32, id: u16, column: &str) -> HWND {
+        let lv = self.make(
+            WS_EX_CLIENTEDGE,
+            WC_LISTVIEWW,
+            "",
+            WS_TABSTOP.0 | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
+            x,
+            y,
+            w,
+            h,
+            id,
+        );
+        unsafe {
+            let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+            SendMessageW(
+                lv,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                Some(WPARAM(ex as usize)),
+                Some(LPARAM(ex as isize)),
+            );
+            let mut t = wide(column);
+            let col = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH,
+                cx: self.px(w - 24),
+                pszText: PWSTR(t.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                lv,
+                LVM_INSERTCOLUMNW,
+                Some(WPARAM(0)),
+                Some(LPARAM(&col as *const _ as isize)),
+            );
+        }
+        lv
+    }
+}
+
+/// Opens the dialog for `spec`. Only one can be open at a time.
+pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
+    if current().is_some() {
+        return;
+    }
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_TAB_CLASSES | ICC_DATE_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class = w!("TaskSchedProps");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(dlgproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class,
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc); // fails harmlessly if already registered
+
+        let scale = GetDpiForWindow(owner).max(96) as i32;
+        let px = |v: i32| v * scale / 96;
+        let title = match &spec.path {
+            Some(p) => format!("{} Properties", crate::tasks::split_path(p).1),
+            None => "Create Task".to_string(),
+        };
+        let t = wide(&title);
+        // Centre on the owner.
+        let mut orc = RECT::default();
+        let _ = GetWindowRect(owner, &mut orc);
+        let (w, h) = (px(640), px(600));
+        let x = orc.left + ((orc.right - orc.left) - w) / 2;
+        let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+            class,
+            PCWSTR(t.as_ptr()),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+            x,
+            y,
+            w,
+            h,
+            Some(owner),
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
+            return;
+        };
+
+        let mut b = Builder {
+            parent: hwnd,
+            font,
+            scale,
+            page: 0,
+            pages: Vec::new(),
+        };
+        let tab = b.make(
+            WINDOW_EX_STYLE::default(),
+            WC_TABCONTROLW,
+            "",
+            WS_TABSTOP.0 | WS_CLIPSIBLINGS.0,
+            8,
+            8,
+            608,
+            500,
+            ID_TAB,
+        );
+        b.pages.pop(); // the tab control itself is on every page
+        for (i, name) in PAGES.iter().enumerate() {
+            let mut t = wide(name);
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: PWSTR(t.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                tab,
+                TCM_INSERTITEMW,
+                Some(WPARAM(i)),
+                Some(LPARAM(&item as *const _ as isize)),
+            );
+        }
+
+        let (x0, y0, fw) = (24, 48, 576);
+
+        // General
+        b.page = 0;
+        b.label("Name:", x0, y0, 90);
+        let name = b.edit(
+            x0 + 100,
+            y0,
+            fw - 100,
+            if spec.path.is_some() {
+                ES_READONLY as u32
+            } else {
+                0
+            },
+        );
+        b.label("Location:", x0, y0 + 34, 90);
+        b.label(&spec.folder, x0 + 100, y0 + 34, fw - 100);
+        b.label("Description:", x0, y0 + 68, 90);
+        let description = b.make(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            "",
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32,
+            x0 + 100,
+            y0 + 68,
+            fw - 100,
+            90,
+            0,
+        );
+        b.label("Run as:", x0, y0 + 172, 90);
+        b.label(
+            &format!("{}, {}", spec.user, spec.logon_label),
+            x0 + 100,
+            y0 + 172,
+            fw - 100,
+        );
+        b.label("Password:", x0, y0 + 206, 90);
+        let password = b.edit(x0 + 100, y0 + 206, 220, ES_PASSWORD as u32);
+        b.label(
+            if spec.needs_password {
+                "Needed to save a task that runs whether you are logged on or not."
+            } else {
+                "Not needed for this task."
+            },
+            x0 + 330,
+            y0 + 206,
+            fw - 330,
+        );
+        let enabled = b.check("Enabled", x0, y0 + 250, 300, 0);
+        let highest = b.check("Run with highest privileges", x0, y0 + 278, 300, 0);
+        let hidden = b.check("Hidden", x0, y0 + 306, 300, 0);
+
+        // Triggers
+        b.page = 1;
+        let trig_list = b.list(x0, y0, fw, 170, ID_TRIG_LIST, "Trigger");
+        b.button("Delete", x0 + fw - 100, y0 + 178, 100, ID_TRIG_DELETE);
+        let gy = y0 + 214;
+        b.make(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            "New trigger",
+            BS_GROUPBOX as u32,
+            x0,
+            gy,
+            fw,
+            220,
+            0,
+        );
+        b.label("Begin:", x0 + 16, gy + 28, 80);
+        let trig_kind = b.make(
+            WINDOW_EX_STYLE::default(),
+            WC_COMBOBOXW,
+            "",
+            WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32,
+            x0 + 100,
+            gy + 26,
+            200,
+            200,
+            ID_TRIG_KIND,
+        );
+        for k in TriggerKind::ALL {
+            let t = wide(k.label());
+            SendMessageW(
+                trig_kind,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(t.as_ptr() as isize)),
+            );
+        }
+        SendMessageW(trig_kind, CB_SETCURSEL, Some(WPARAM(1)), None);
+        b.label("Start:", x0 + 16, gy + 64, 80);
+        let trig_date = b.make(
+            WINDOW_EX_STYLE::default(),
+            DATETIMEPICK_CLASSW,
+            "",
+            WS_TABSTOP.0 | DTS_SHORTDATEFORMAT,
+            x0 + 100,
+            gy + 62,
+            140,
+            24,
+            0,
+        );
+        let trig_time = b.make(
+            WINDOW_EX_STYLE::default(),
+            DATETIMEPICK_CLASSW,
+            "",
+            WS_TABSTOP.0 | DTS_TIMEFORMAT | DTS_UPDOWN,
+            x0 + 250,
+            gy + 62,
+            110,
+            24,
+            0,
+        );
+        b.label("Recur every:", x0 + 16, gy + 100, 80);
+        let trig_every = b.edit(x0 + 100, gy + 98, 60, ES_NUMBER as u32);
+        set_text(trig_every, "1");
+        let trig_unit = b.label("days", x0 + 168, gy + 100, 80);
+        let mut trig_days = [HWND::default(); 7];
+        for (i, d) in WEEKDAYS.iter().enumerate() {
+            trig_days[i] = b.check(d, x0 + 100 + (i as i32) * 64, gy + 136, 60, 0);
+        }
+        b.button("Add trigger", x0 + fw - 136, gy + 178, 120, ID_TRIG_ADD);
+
+        // Actions
+        b.page = 2;
+        let act_list = b.list(x0, y0, fw, 170, ID_ACT_LIST, "Action");
+        b.button("Delete", x0 + fw - 100, y0 + 178, 100, ID_ACT_DELETE);
+        let gy = y0 + 214;
+        b.make(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            "Start a program",
+            BS_GROUPBOX as u32,
+            x0,
+            gy,
+            fw,
+            220,
+            0,
+        );
+        b.label("Program/script:", x0 + 16, gy + 28, 110);
+        let act_path = b.edit(x0 + 130, gy + 26, fw - 250, 0);
+        b.button("Browse…", x0 + fw - 112, gy + 25, 96, ID_ACT_BROWSE);
+        b.label("Arguments:", x0 + 16, gy + 64, 110);
+        let act_args = b.edit(x0 + 130, gy + 62, fw - 146, 0);
+        b.label("Start in:", x0 + 16, gy + 100, 110);
+        let act_dir = b.edit(x0 + 130, gy + 98, fw - 146, 0);
+        b.button(
+            "Update selected",
+            x0 + fw - 276,
+            gy + 178,
+            130,
+            ID_ACT_UPDATE,
+        );
+        b.button("Add as new", x0 + fw - 136, gy + 178, 120, ID_ACT_ADD);
+
+        // Settings
+        b.page = 3;
+        let allow_demand = b.check("Allow task to be run on demand", x0, y0, fw, 0);
+        let start_when_available = b.check(
+            "Run task as soon as possible after a scheduled start is missed",
+            x0,
+            y0 + 30,
+            fw,
+            0,
+        );
+        let limit = b.check(
+            "Stop the task if it runs longer than:",
+            x0,
+            y0 + 60,
+            280,
+            ID_LIMIT,
+        );
+        let limit_hours = b.edit(x0 + 290, y0 + 59, 60, ES_NUMBER as u32);
+        b.label("hours", x0 + 358, y0 + 60, 60);
+        let ac_only = b.check(
+            "Start the task only if the computer is on AC power",
+            x0,
+            y0 + 104,
+            fw,
+            0,
+        );
+        let stop_on_battery = b.check(
+            "Stop if the computer switches to battery power",
+            x0 + 20,
+            y0 + 134,
+            fw - 20,
+            0,
+        );
+        let wake = b.check("Wake the computer to run this task", x0, y0 + 164, fw, 0);
+
+        // OK / Cancel (on every page).
+        b.page = usize::MAX;
+        let ok = b.button(
+            if spec.path.is_some() { "OK" } else { "Create" },
+            416,
+            520,
+            96,
+            ID_OK,
+        );
+        b.button("Cancel", 520, 520, 96, ID_CANCEL);
+
+        // Keep the tab control below its pages so it never paints over them.
+        let _ = SetWindowPos(tab, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+
+        set_text(name, &spec.name);
+        set_text(
+            description,
+            &spec.description.replace("\r\n", "\n").replace('\n', "\r\n"),
+        );
+        let _ = EnableWindow(password, spec.needs_password);
+        set_checked(enabled, spec.enabled);
+        set_checked(highest, spec.highest);
+        set_checked(hidden, spec.hidden);
+        set_checked(allow_demand, spec.allow_demand);
+        set_checked(start_when_available, spec.start_when_available);
+        set_checked(limit, spec.limit_hours.is_some());
+        set_text(limit_hours, &spec.limit_hours.unwrap_or(72).to_string());
+        let _ = EnableWindow(limit_hours, spec.limit_hours.is_some());
+        set_checked(ac_only, spec.ac_only);
+        set_checked(stop_on_battery, spec.stop_on_battery);
+        set_checked(wake, spec.wake);
+
+        let pages = std::mem::take(&mut b.pages);
+        DLG.with(|d| {
+            *d.borrow_mut() = Some(Dlg {
+                hwnd,
+                owner,
+                spec,
+                save_tx,
+                pages,
+                name,
+                description,
+                password,
+                enabled,
+                highest,
+                hidden,
+                trig_list,
+                trig_kind,
+                trig_date,
+                trig_time,
+                trig_every,
+                trig_unit,
+                trig_days,
+                act_list,
+                act_path,
+                act_args,
+                act_dir,
+                allow_demand,
+                start_when_available,
+                limit,
+                limit_hours,
+                ac_only,
+                stop_on_battery,
+                wake,
+                ok,
+            })
+        });
+        refresh_lists();
+        on_kind_changed();
+        show_page(0);
+        let _ = EnableWindow(owner, false);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ =
+            windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(if current_spec_is_new() {
+                name
+            } else {
+                description
+            }));
+    }
+}
+
+fn current_spec_is_new() -> bool {
+    with_dlg(|d| d.spec.path.is_none()).unwrap_or(true)
+}
+
+fn show_page(page: usize) {
+    let Some(pages) = with_dlg(|d| d.pages.clone()) else {
+        return;
+    };
+    for (h, p) in pages {
+        if p == usize::MAX {
+            continue;
+        }
+        unsafe {
+            let _ = ShowWindow(h, if p == page { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
+fn refresh_lists() {
+    let Some((tl, al, trig, acts)) = with_dlg(|d| {
+        (
+            d.trig_list,
+            d.act_list,
+            d.spec
+                .triggers
+                .iter()
+                .map(|t| t.summary())
+                .collect::<Vec<_>>(),
+            d.spec
+                .actions
+                .iter()
+                .map(|a| a.summary())
+                .collect::<Vec<_>>(),
+        )
+    }) else {
+        return;
+    };
+    fill_list(tl, &trig);
+    fill_list(al, &acts);
+}
+
+fn selected_kind() -> TriggerKind {
+    let i =
+        with_dlg(|d| unsafe { SendMessageW(d.trig_kind, CB_GETCURSEL, None, None).0 }).unwrap_or(0);
+    TriggerKind::ALL
+        .get(i.max(0) as usize)
+        .copied()
+        .unwrap_or(TriggerKind::Daily)
+}
+
+/// Enables only the inputs that matter for the chosen trigger type.
+fn on_kind_changed() {
+    let kind = selected_kind();
+    with_dlg(|d| unsafe {
+        let _ = EnableWindow(d.trig_date, kind.has_start());
+        let _ = EnableWindow(d.trig_time, kind.has_start());
+        let recurring = matches!(kind, TriggerKind::Daily | TriggerKind::Weekly);
+        let _ = EnableWindow(d.trig_every, recurring);
+        set_text(
+            d.trig_unit,
+            if kind == TriggerKind::Weekly {
+                "weeks"
+            } else {
+                "days"
+            },
+        );
+        for h in d.trig_days {
+            let _ = EnableWindow(h, kind == TriggerKind::Weekly);
+        }
+    });
+}
+
+fn picker_time(h: HWND) -> SYSTEMTIME {
+    let mut st = unsafe { GetLocalTime() };
+    unsafe {
+        SendMessageW(
+            h,
+            DTM_GETSYSTEMTIME,
+            None,
+            Some(LPARAM(&mut st as *mut _ as isize)),
+        );
+    }
+    st
+}
+
+fn add_trigger() {
+    let kind = selected_kind();
+    let Some((date, time, every, days)) = with_dlg(|d| {
+        let days = d
+            .trig_days
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| checked(**h))
+            .fold(0i16, |m, (i, _)| m | (1 << i));
+        (
+            picker_time(d.trig_date),
+            picker_time(d.trig_time),
+            text(d.trig_every),
+            days,
+        )
+    }) else {
+        return;
+    };
+    let start = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        date.wYear, date.wMonth, date.wDay, time.wHour, time.wMinute, time.wSecond
+    );
+    let interval = every.trim().parse::<i16>().unwrap_or(1).max(1);
+    if kind == TriggerKind::Weekly && days == 0 {
+        message("Pick at least one day of the week.", MB_ICONWARNING);
+        return;
+    }
+    with_dlg(|d| {
+        d.spec.triggers.push(TriggerSpec::New(NewTrigger {
+            kind,
+            start,
+            interval,
+            days_of_week: days,
+        }))
+    });
+    refresh_lists();
+}
+
+fn delete_selected(trigger: bool) {
+    with_dlg(|d| {
+        let lv = if trigger { d.trig_list } else { d.act_list };
+        if let Some(i) = list_selection(lv) {
+            if trigger && i < d.spec.triggers.len() {
+                d.spec.triggers.remove(i);
+            } else if !trigger && i < d.spec.actions.len() {
+                d.spec.actions.remove(i);
+            }
+        }
+    });
+    refresh_lists();
+}
+
+fn action_fields() -> Option<(String, String, String)> {
+    with_dlg(|d| {
+        (
+            text(d.act_path).trim().to_string(),
+            text(d.act_args),
+            text(d.act_dir).trim().to_string(),
+        )
+    })
+}
+
+fn add_or_update_action(update: bool) {
+    let Some((path, args, dir)) = action_fields() else {
+        return;
+    };
+    if path.is_empty() {
+        message("Enter a program or script to start.", MB_ICONWARNING);
+        return;
+    }
+    let mut problem = None;
+    with_dlg(|d| {
+        if update {
+            match list_selection(d.act_list).and_then(|i| d.spec.actions.get_mut(i)) {
+                Some(a) if a.exec => {
+                    a.path = path;
+                    a.args = args;
+                    a.dir = dir;
+                }
+                Some(_) => problem = Some("Only \"Start a program\" actions can be edited here."),
+                None => problem = Some("Select the action to update first."),
+            }
+        } else {
+            d.spec.actions.push(ActionSpec {
+                existing: None,
+                exec: true,
+                path,
+                args,
+                dir,
+                other: String::new(),
+            });
+        }
+    });
+    if let Some(p) = problem {
+        message(p, MB_ICONWARNING);
+    }
+    refresh_lists();
+}
+
+fn on_action_selected() {
+    with_dlg(|d| {
+        if let Some(a) = list_selection(d.act_list).and_then(|i| d.spec.actions.get(i))
+            && a.exec
+        {
+            set_text(d.act_path, &a.path);
+            set_text(d.act_args, &a.args);
+            set_text(d.act_dir, &a.dir);
+        }
+    });
+}
+
+fn browse() {
+    let Some((hwnd, path)) = with_dlg(|d| (d.hwnd, d.act_path)) else {
+        return;
+    };
+    let mut file = [0u16; 1024];
+    let filter =
+        wide("Programs and scripts\0*.exe;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.com\0All files\0*.*\0");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+        let mut p = String::from_utf16_lossy(&file[..n]);
+        if p.contains(' ') {
+            p = format!("\"{p}\"");
+        }
+        set_text(path, &p);
+    }
+}
+
+fn message(text: &str, icon: MESSAGEBOX_STYLE) {
+    let hwnd = current().unwrap_or_default();
+    let t = wide(text);
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(t.as_ptr()),
+            w!("Task Scheduler"),
+            MB_OK | icon,
+        );
+    }
+}
+
+/// Reads every field back into the spec, validates, and sends it to save.
+fn submit() {
+    let r = with_dlg(|d| {
+        let s = &mut d.spec;
+        if s.path.is_none() {
+            s.name = text(d.name).trim().to_string();
+        }
+        s.description = text(d.description);
+        s.password = text(d.password);
+        s.enabled = checked(d.enabled);
+        s.highest = checked(d.highest);
+        s.hidden = checked(d.hidden);
+        s.allow_demand = checked(d.allow_demand);
+        s.start_when_available = checked(d.start_when_available);
+        s.limit_hours = if checked(d.limit) {
+            text(d.limit_hours)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|h| *h > 0)
+        } else {
+            None
+        };
+        s.ac_only = checked(d.ac_only);
+        s.stop_on_battery = checked(d.stop_on_battery);
+        s.wake = checked(d.wake);
+
+        let problem = if s.name.is_empty() {
+            Some("Enter a name for the task.")
+        } else if s
+            .name
+            .contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        {
+            Some("The name can't contain \\ / : * ? \" < > |")
+        } else if s.actions.is_empty() {
+            Some("Add at least one action on the Actions tab.")
+        } else if s.needs_password && s.password.is_empty() {
+            Some("Enter the account password on the General tab to save this task.")
+        } else {
+            None
+        };
+        if problem.is_none() {
+            (d.save_tx)(Box::new(s.clone()));
+            unsafe {
+                let _ = EnableWindow(d.ok, false);
+            }
+            set_text(d.ok, "Saving…");
+        }
+        problem
+    })
+    .flatten();
+    if let Some(p) = r {
+        message(p, MB_ICONWARNING);
+    }
+}
+
+/// The worker's answer to a save: close on success, otherwise show why and
+/// keep the dialog (and the user's edits) open.
+pub fn on_saved(result: &Result<String, String>) {
+    match result {
+        Ok(_) => close(),
+        Err(e) => {
+            with_dlg(|d| unsafe {
+                let _ = EnableWindow(d.ok, true);
+                set_text(
+                    d.ok,
+                    if d.spec.path.is_some() {
+                        "OK"
+                    } else {
+                        "Create"
+                    },
+                );
+            });
+            let hint = if e.to_lowercase().contains("access") {
+                "\n\nTry running as administrator."
+            } else {
+                ""
+            };
+            message(
+                &format!("Could not save the task:\n{e}{hint}"),
+                MB_ICONERROR,
+            );
+        }
+    }
+}
+
+fn close() {
+    if let Some((hwnd, owner)) = with_dlg(|d| (d.hwnd, d.owner)) {
+        unsafe {
+            // Re-enable the owner first so Windows gives it the focus back.
+            let _ = EnableWindow(owner, true);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as u16;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                match id {
+                    ID_OK => submit(),
+                    ID_CANCEL => close(),
+                    ID_TRIG_ADD => add_trigger(),
+                    ID_TRIG_DELETE => delete_selected(true),
+                    ID_TRIG_KIND if code == CBN_SELCHANGE => on_kind_changed(),
+                    ID_ACT_DELETE => delete_selected(false),
+                    ID_ACT_ADD => add_or_update_action(false),
+                    ID_ACT_UPDATE => add_or_update_action(true),
+                    ID_ACT_BROWSE => browse(),
+                    ID_LIMIT => {
+                        with_dlg(|d| EnableWindow(d.limit_hours, checked(d.limit)));
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_NOTIFY => {
+                let hdr = &*(lparam.0 as *const NMHDR);
+                match (hdr.idFrom as u16, hdr.code) {
+                    (ID_TAB, TCN_SELCHANGE) => {
+                        let i = SendMessageW(hdr.hwndFrom, TCM_GETCURSEL, None, None).0;
+                        show_page(i.max(0) as usize);
+                    }
+                    (ID_ACT_LIST, LVN_ITEMCHANGED) => {
+                        let nm = &*(lparam.0 as *const NMLISTVIEW);
+                        if (nm.uNewState & LVIS_SELECTED.0) != 0 {
+                            on_action_selected();
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            // Labels and checkboxes on the white tab pages.
+            WM_CTLCOLORSTATIC => {
+                SetBkColor(HDC(wparam.0 as _), COLORREF(GetSysColor(COLOR_WINDOW)));
+                LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+            }
+            WM_CLOSE => {
+                close();
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                DLG.with(|d| *d.borrow_mut() = None);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
