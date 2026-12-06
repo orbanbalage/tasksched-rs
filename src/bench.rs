@@ -20,7 +20,7 @@ pub fn run() -> windows::core::Result<()> {
     say!(
         "tasks: {} in {} folders; connect {}, full scan {}",
         list.rows.len(),
-        list.folders,
+        list.folders.len(),
         ms(list.connect_time),
         ms(list.total_time)
     );
@@ -28,7 +28,7 @@ pub fn run() -> windows::core::Result<()> {
     // 2. Whole history log.
     let t = Instant::now();
     let mut first = None;
-    let n = history::query(None, |_, _| {
+    let n = history::query(None, None, |_, _| {
         first.get_or_insert(t.elapsed());
         true
     })?;
@@ -49,7 +49,7 @@ pub fn run() -> windows::core::Result<()> {
     for row in &list.rows {
         let t = Instant::now();
         let mut got = 0;
-        let _ = history::query(Some(&row.path), |page, _| {
+        let _ = history::query(Some(&row.path), None, |page, _| {
             got = page.len();
             false // stop after the first page, like opening the History tab
         });

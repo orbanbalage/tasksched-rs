@@ -1,7 +1,7 @@
 # tasksched
 
 A fast, non-blocking front end for the built-in Windows Task Scheduler, written in Rust with classic Win32.
-This is the **read-only prototype** (step 2): it lists every task and shows History without freezing, and it measures itself so we can compare it against `taskschd.msc`.
+It browses every task folder, runs, ends, enables, disables and deletes tasks, and shows filterable History, all without freezing. It also measures itself so we can compare it against `taskschd.msc`.
 
 Requires Windows 10 or 11.
 
@@ -9,6 +9,10 @@ Requires Windows 10 or 11.
 
 - Tasks come from the Task Scheduler COM API (`ITaskService`) on a background thread.
 - History is the `Microsoft-Windows-TaskScheduler/Operational` event log. It is read newest first, 256 events per page, on a second background thread. Clicking another task cancels the old query.
+- Run, end, enable, disable and delete also run on the background Task Scheduler thread; the row updates when the service answers.
+- The task list refreshes itself every 5 seconds in the background, keeping your selection and scroll position.
+- History refreshes every 5 seconds too. It only asks the event log for events newer than the newest one shown, so a refresh costs almost nothing, and new events appear on top without moving the rows you are looking at.
+- The History filter runs over the rows already loaded, so it updates as you type.
 - Both lists are virtual ListViews, which only draw the visible rows.
 - The UI thread never waits on COM or the event log.
 
@@ -37,8 +41,15 @@ Run these from an **administrator** terminal, so all tasks and the full history 
 
 Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch numbers.
 
-## Known limits of this prototype
+## Using it
 
-- Read-only: no run, enable, disable, or edit yet (that is step 3).
+- Pick a folder on the left. Selecting a folder shows the History of all tasks; selecting a task shows its own History.
+- **Action** menu, or right-click a task: Run, End, Enable, Disable, Delete, Refresh.
+- Keyboard: **Enter** runs and **Del** deletes the selected task (with a confirmation), **F5** refreshes, **Tab** moves between panes.
+- Changing tasks in system folders needs an administrator terminal; otherwise you get an "access denied" message.
+
+## Known limits
+
+- Creating and editing tasks is not there yet (that is step 4).
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
