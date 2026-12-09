@@ -53,3 +53,7 @@ Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch
 - Creating and editing tasks is not there yet (that is step 4).
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
+
+## Unsafe code audit
+
+`tools/anneal-scan.sh` runs Google's [Anneal](https://github.com/google/anneal) coverage scanner over the crate (Linux or WSL). See [docs/anneal-audit.md](docs/anneal-audit.md) for what it found and why full Anneal verification doesn't apply yet.
