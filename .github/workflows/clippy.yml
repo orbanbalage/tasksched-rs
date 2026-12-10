@@ -1,0 +1,22 @@
+name: clippy
+
+# Lints only; Windows builds and benchmarks run on a real Windows PC.
+# The crate is Windows-only, so it is type-checked for the MSVC target from
+# Linux (no linking needed). Cargo.toml [lints] and clippy.toml hold the
+# unsafe-code policy.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings

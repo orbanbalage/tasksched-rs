@@ -7,8 +7,10 @@
 //! the UI thread never waits on the Task Scheduler service or the event log.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
@@ -29,9 +31,10 @@ use crate::history::{self, HistEvent};
 use crate::tasks::{self, Action, TaskList, TaskRow};
 use crate::util::wide;
 
-const WM_APP_TASKS: u32 = WM_APP + 1;
-const WM_APP_HIST: u32 = WM_APP + 2;
-const WM_APP_ACTION: u32 = WM_APP + 3;
+/// "Worker results are waiting in `INBOX`". Carries no data: any process on
+/// the desktop can post WM_APP messages to our window, so `lparam` must never
+/// be trusted as a pointer.
+const WM_APP_INBOX: u32 = WM_APP + 1;
 
 const ID_TASKS: usize = 101;
 const ID_HIST: usize = 102;
@@ -79,6 +82,17 @@ struct HistMsg {
     elapsed: Duration,
     error: Option<String>,
 }
+
+/// A worker thread's result, waiting for the UI thread.
+enum UiMsg {
+    Tasks(TasksMsg),
+    Action(ActionMsg),
+    Hist(HistMsg),
+}
+
+/// Worker results in arrival order. Workers push, then post `WM_APP_INBOX`;
+/// the UI thread drains it.
+static INBOX: Mutex<VecDeque<UiMsg>> = Mutex::new(VecDeque::new());
 
 struct HistRow {
     cols: [Vec<u16>; 4],
@@ -134,12 +148,32 @@ fn ms(d: Duration) -> String {
     format!("{:.0} ms", d.as_secs_f64() * 1000.0)
 }
 
-/// Hand a boxed message to the UI thread; frees it if the window is gone.
-fn post<T>(hwnd: isize, msg: u32, payload: Box<T>) {
-    let ptr = Box::into_raw(payload);
-    let ok = unsafe { PostMessageW(Some(HWND(hwnd as _)), msg, WPARAM(0), LPARAM(ptr as isize)) };
-    if ok.is_err() {
-        drop(unsafe { Box::from_raw(ptr) });
+/// Hands a worker result to the UI thread and wakes it.
+fn post(hwnd: isize, msg: UiMsg) {
+    INBOX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(msg);
+    // SAFETY: the message carries only integers, so there is nothing for the
+    // receiver to dereference. If the window is already gone the call fails
+    // and the queued result is simply never read.
+    let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_APP_INBOX, WPARAM(0), LPARAM(0)) };
+}
+
+/// Handles every queued worker result, oldest first. The lock is released
+/// before each handler runs, so handlers may post or pump messages freely.
+fn drain_inbox() {
+    loop {
+        let next = INBOX
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        match next {
+            None => return,
+            Some(UiMsg::Tasks(m)) => on_tasks(m),
+            Some(UiMsg::Action(m)) => on_action(m),
+            Some(UiMsg::Hist(m)) => on_hist(m),
+        }
     }
 }
 
@@ -163,12 +197,17 @@ fn folder_label(path: &str) -> &str {
 }
 
 pub fn run(start: Instant) {
+    // SAFETY: One-time window setup on the UI thread. Every struct passed by
+    // pointer (`icc`, `wc`, `msg`, the cue banner text) is a local that
+    // outlives the call using it; class and window names are static `w!`
+    // literals; `wndproc` matches the WNDPROC signature. Window handles
+    // come from the CreateWindowExW calls just above their use.
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_TREEVIEW_CLASSES,
         };
-        let _ = InitCommonControlsEx(&icc);
+        let _ = InitCommonControlsEx(&raw const icc);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("TaskSchedMain");
@@ -182,7 +221,7 @@ pub fn run(start: Instant) {
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as _),
             ..Default::default()
         };
-        RegisterClassExW(&wc);
+        RegisterClassExW(&raw const wc);
 
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -357,15 +396,15 @@ pub fn run(start: Instant) {
         SetTimer(Some(hwnd), TIMER_REFRESH, REFRESH_EVERY_MS, None);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_KEYDOWN && handle_key(hwnd, msg.wParam.0 as u16) {
                 continue;
             }
-            if IsDialogMessageW(hwnd, &msg).as_bool() {
+            if IsDialogMessageW(hwnd, &raw const msg).as_bool() {
                 continue;
             }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let _ = TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
         }
     }
 }
@@ -374,6 +413,7 @@ pub fn run(start: Instant) {
 /// selected task while the task list has focus.
 fn handle_key(hwnd: HWND, vk: u16) -> bool {
     let tasks_lv = with_state(|s| s.tasks_lv).unwrap_or_default();
+    // SAFETY: takes no arguments.
     let focus_on_tasks = unsafe { GetFocus() } == tasks_lv;
     let cmd = match vk {
         v if v == VK_F5.0 => IDM_REFRESH,
@@ -381,6 +421,7 @@ fn handle_key(hwnd: HWND, vk: u16) -> bool {
         v if v == VK_DELETE.0 && focus_on_tasks => IDM_DELETE,
         _ => return false,
     };
+    // SAFETY: `hwnd` is our main window; WM_COMMAND carries only integers.
     unsafe {
         SendMessageW(
             hwnd,
@@ -392,7 +433,10 @@ fn handle_key(hwnd: HWND, vk: u16) -> bool {
     true
 }
 
-unsafe fn build_menu() -> HMENU {
+fn build_menu() -> HMENU {
+    // SAFETY: the menus are fresh handles from CreateMenu/CreatePopupMenu and the
+    // item labels are static `w!` literals. A failed call leaves a
+    // shorter menu, not unsound state.
     unsafe {
         let bar = CreateMenu().unwrap_or_default();
         let file = CreatePopupMenu().unwrap_or_default();
@@ -405,7 +449,8 @@ unsafe fn build_menu() -> HMENU {
     }
 }
 
-unsafe fn action_menu() -> HMENU {
+fn action_menu() -> HMENU {
+    // SAFETY: `m` is a fresh popup menu and the labels are static `w!` literals.
     unsafe {
         let m = CreatePopupMenu().unwrap_or_default();
         let _ = AppendMenuW(m, MF_STRING, IDM_RUN as usize, w!("&Run\tEnter"));
@@ -423,6 +468,8 @@ unsafe fn action_menu() -> HMENU {
 
 /// The system message font (Segoe UI on Windows 10/11).
 fn ui_font() -> HFONT {
+    // SAFETY: `ncm` is a local with `cbSize` set, and its size is passed as the
+    // buffer length; the font struct read by CreateFontIndirectW lives in it.
     unsafe {
         let mut ncm = NONCLIENTMETRICSW {
             cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
@@ -431,12 +478,12 @@ fn ui_font() -> HFONT {
         if SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
             ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
+            Some((&raw mut ncm).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
         .is_ok()
         {
-            CreateFontIndirectW(&ncm.lfMessageFont)
+            CreateFontIndirectW(&raw const ncm.lfMessageFont)
         } else {
             HFONT::default()
         }
@@ -445,6 +492,8 @@ fn ui_font() -> HFONT {
 
 /// Owns the Task Scheduler connection. Every COM call happens here.
 fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
+    // SAFETY: COM init on this worker thread, before any COM call; the
+    // reserved pointer must be None.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -456,7 +505,7 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
         match cmd {
             Cmd::Reload => {
                 let r = tasks::list_all().map_err(|e| e.to_string());
-                post(hwnd, WM_APP_TASKS, Box::new(TasksMsg(r)));
+                post(hwnd, UiMsg::Tasks(TasksMsg(r)));
             }
             Cmd::Act(path, action) => {
                 let result = match &svc {
@@ -473,8 +522,7 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
                 };
                 post(
                     hwnd,
-                    WM_APP_ACTION,
-                    Box::new(ActionMsg {
+                    UiMsg::Action(ActionMsg {
                         path,
                         action,
                         result,
@@ -506,8 +554,7 @@ fn history_worker(hwnd: isize, rx: Receiver<HistReq>) {
             let error = res.err().map(|e| e.to_string());
             post(
                 hwnd,
-                WM_APP_HIST,
-                Box::new(HistMsg {
+                UiMsg::Hist(HistMsg {
                     generation,
                     newer: true,
                     events,
@@ -524,8 +571,7 @@ fn history_worker(hwnd: isize, rx: Receiver<HistReq>) {
             }
             post(
                 hwnd,
-                WM_APP_HIST,
-                Box::new(HistMsg {
+                UiMsg::Hist(HistMsg {
                     generation,
                     newer: false,
                     events,
@@ -540,8 +586,7 @@ fn history_worker(hwnd: isize, rx: Receiver<HistReq>) {
             let error = Some(format!("{e} (is history enabled? run as administrator?)"));
             post(
                 hwnd,
-                WM_APP_HIST,
-                Box::new(HistMsg {
+                UiMsg::Hist(HistMsg {
                     generation,
                     newer: false,
                     events: vec![],
@@ -554,7 +599,9 @@ fn history_worker(hwnd: isize, rx: Receiver<HistReq>) {
     }
 }
 
-unsafe fn make_list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
+fn make_list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
+    // SAFETY: `parent` is our live main window; `text` and `col` are locals
+    // that outlive each synchronous SendMessageW that reads them.
     unsafe {
         let style = WS_CHILD
             | WS_VISIBLE
@@ -594,7 +641,7 @@ unsafe fn make_list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
                 lv,
                 LVM_INSERTCOLUMNW,
                 Some(WPARAM(i)),
-                Some(LPARAM(&col as *const _ as isize)),
+                Some(LPARAM(&raw const col as isize)),
             );
         }
         lv
@@ -615,12 +662,14 @@ fn layout(hwnd: HWND) {
     }) else {
         return;
     };
+    // SAFETY: window handles are ours (a stale one only fails), and `rc` /
+    // `src` are writable locals.
     unsafe {
         SendMessageW(status, WM_SIZE, None, None);
         let mut rc = RECT::default();
         let mut src = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let _ = GetWindowRect(status, &mut src);
+        let _ = GetClientRect(hwnd, &raw mut rc);
+        let _ = GetWindowRect(status, &raw mut src);
         let scale = GetDpiForWindow(hwnd).max(96) as i32;
         let px = |v: i32| v * scale / 96;
         let h = (rc.bottom - (src.bottom - src.top)).max(0);
@@ -650,6 +699,7 @@ fn refresh_status() {
         return;
     };
     let w = wide(&text);
+    // SAFETY: `w` is a NUL-terminated UTF-16 buffer that outlives the call.
     unsafe {
         let _ = SetWindowTextW(status, PCWSTR(w.as_ptr()));
     }
@@ -657,6 +707,7 @@ fn refresh_status() {
 
 fn selected_path() -> Option<String> {
     let lv = with_state(|s| s.tasks_lv)?;
+    // SAFETY: LVM_GETNEXTITEM takes only integers.
     let i = unsafe {
         SendMessageW(
             lv,
@@ -673,6 +724,8 @@ fn selected_path() -> Option<String> {
 }
 
 fn select_task_row(lv: HWND, index: Option<usize>) {
+    // SAFETY: `item` is a local that outlives each synchronous SendMessageW
+    // that reads it.
     unsafe {
         let mut item = LVITEMW {
             stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
@@ -685,7 +738,7 @@ fn select_task_row(lv: HWND, index: Option<usize>) {
                     lv,
                     LVM_SETITEMSTATE,
                     Some(WPARAM(i)),
-                    Some(LPARAM(&item as *const _ as isize)),
+                    Some(LPARAM(&raw const item as isize)),
                 );
                 SendMessageW(lv, LVM_ENSUREVISIBLE, Some(WPARAM(i)), Some(LPARAM(0)));
             }
@@ -694,7 +747,7 @@ fn select_task_row(lv: HWND, index: Option<usize>) {
                     lv,
                     LVM_SETITEMSTATE,
                     Some(WPARAM(usize::MAX)),
-                    Some(LPARAM(&item as *const _ as isize)),
+                    Some(LPARAM(&raw const item as isize)),
                 );
             }
         }
@@ -715,6 +768,7 @@ fn rebuild_visible(keep: Option<String>) {
     }) else {
         return;
     };
+    // SAFETY: LVM_GETNEXTITEM takes only integers.
     let current = unsafe {
         SendMessageW(
             lv,
@@ -724,6 +778,7 @@ fn rebuild_visible(keep: Option<String>) {
         )
     }
     .0;
+    // SAFETY: LVM_SETITEMCOUNT takes only integers; InvalidateRect gets no rect.
     unsafe {
         SendMessageW(
             lv,
@@ -750,6 +805,9 @@ fn build_tree() {
     else {
         return;
     };
+    // SAFETY: `tree` is our TreeView. Each TVINSERTSTRUCTW and its `text`
+    // buffer are locals that outlive the synchronous insert, which copies
+    // the text; tree item handles come from the TreeView itself.
     unsafe {
         SendMessageW(
             tree,
@@ -788,7 +846,7 @@ fn build_tree() {
                     tree,
                     TVM_INSERTITEMW,
                     Some(WPARAM(0)),
-                    Some(LPARAM(&ins as *const _ as isize)),
+                    Some(LPARAM(&raw const ins as isize)),
                 )
                 .0,
             );
@@ -840,6 +898,7 @@ fn request_history(path: Option<String>) {
     }) else {
         return;
     };
+    // SAFETY: LVM_SETITEMCOUNT takes only integers.
     unsafe {
         SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)));
     }
@@ -870,6 +929,7 @@ fn apply_hist_filter() {
     }) else {
         return;
     };
+    // SAFETY: LVM_SETITEMCOUNT takes only integers; InvalidateRect gets no rect.
     unsafe {
         SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(n)), Some(LPARAM(0)));
         let _ = InvalidateRect(Some(lv), None, false);
@@ -884,6 +944,7 @@ fn on_tasks(msg: TasksMsg) {
         match msg.0 {
             Ok(list) => {
                 let ui_time = s.start.elapsed();
+                // SAFETY: takes no arguments.
                 let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
                 let timing = format!(
                     "scan {} (connect {}), refreshed at {:02}:{:02}:{:02} (every {} s)",
@@ -972,7 +1033,9 @@ fn on_action(msg: ActionMsg) {
             msg.action.label().to_lowercase(),
             msg.path
         ));
+        // SAFETY: `lv` is our ListView; a stale handle only fails.
         let parent = unsafe { GetParent(lv) }.unwrap_or_default();
+        // SAFETY: `text` is a NUL-terminated UTF-16 buffer that outlives this modal call.
         unsafe {
             MessageBoxW(
                 Some(parent),
@@ -994,6 +1057,7 @@ fn hist_row(e: &HistEvent) -> HistRow {
 }
 
 fn clock() -> String {
+    // SAFETY: takes no arguments.
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
@@ -1048,6 +1112,8 @@ fn on_hist_newer(msg: HistMsg) {
     .flatten();
     let Some((lv, n, added)) = r else { return };
     if added > 0 {
+        // SAFETY: `lv` is our history ListView; `item` and `rc` are locals that
+        // outlive each synchronous SendMessageW that uses them.
         unsafe {
             let sel = SendMessageW(
                 lv,
@@ -1073,7 +1139,7 @@ fn on_hist_newer(msg: HistMsg) {
                     lv,
                     LVM_SETITEMSTATE,
                     Some(WPARAM(sel as usize + added)),
-                    Some(LPARAM(&item as *const _ as isize)),
+                    Some(LPARAM(&raw const item as isize)),
                 );
             }
             if top > 0 {
@@ -1086,7 +1152,7 @@ fn on_hist_newer(msg: HistMsg) {
                     lv,
                     LVM_GETITEMRECT,
                     Some(WPARAM(0)),
-                    Some(LPARAM(&mut rc as *mut _ as isize)),
+                    Some(LPARAM(&raw mut rc as isize)),
                 );
                 let dy = (rc.bottom - rc.top) * added as i32;
                 SendMessageW(lv, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
@@ -1141,6 +1207,7 @@ fn on_hist(msg: HistMsg) {
     })
     .flatten();
     if let Some((lv, n)) = r {
+        // SAFETY: LVM_SETITEMCOUNT takes only integers.
         unsafe {
             // Keep scroll position and selection while rows stream in.
             SendMessageW(
@@ -1160,6 +1227,8 @@ fn on_command(hwnd: HWND, id: u16, code: u16) {
             return;
         };
         let mut buf = [0u16; 256];
+        // SAFETY: the binding passes `buf`'s length, so the control can't write past
+        // it; the count it returns is bounds-checked by the slice below.
         let n = unsafe { GetWindowTextW(filter, &mut buf) } as usize;
         let text = String::from_utf16_lossy(&buf[..n]).trim().to_lowercase();
         with_state(|s| s.hist_filter = text);
@@ -1177,6 +1246,7 @@ fn on_command(hwnd: HWND, id: u16, code: u16) {
             return;
         }
         IDM_EXIT => {
+            // SAFETY: `hwnd` is our main window, destroyed once from its own thread.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -1189,6 +1259,7 @@ fn on_command(hwnd: HWND, id: u16, code: u16) {
         let text = wide(&format!(
             "Delete the task \"{path}\"?\n\nThis cannot be undone."
         ));
+        // SAFETY: `text` is a NUL-terminated UTF-16 buffer that outlives this modal call.
         let answer = unsafe {
             MessageBoxW(
                 Some(hwnd),
@@ -1217,125 +1288,153 @@ fn reload() {
     });
 }
 
+/// Handles WM_NOTIFY from our child controls.
+///
+/// # Safety
+///
+/// `lparam` must be the `lparam` of a WM_NOTIFY that Windows delivered to our
+/// window procedure: a valid pointer to an `NMHDR` that heads the notification
+/// struct matching its `idFrom` / `code`, live and exclusively ours until we
+/// return.
 unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
-    unsafe {
-        let hdr = &*(lparam.0 as *const NMHDR);
-        match (hdr.idFrom, hdr.code) {
-            (ID_TASKS | ID_HIST, LVN_GETDISPINFOW) => {
-                let di = &mut *(lparam.0 as *mut NMLVDISPINFOW);
-                if (di.item.mask & LVIF_TEXT).0 != 0 {
-                    let (row, col) = (di.item.iItem as usize, di.item.iSubItem as usize);
-                    let ptr = with_state(|s| match hdr.idFrom {
-                        ID_TASKS => s
-                            .visible
-                            .get(row)
-                            .and_then(|&r| s.cells[r].get(col))
-                            .map(|v| v.as_ptr()),
-                        _ => s
-                            .hist_visible
-                            .get(row)
-                            .and_then(|&r| s.hist[r].cols.get(col))
-                            .map(|v| v.as_ptr()),
-                    })
-                    .flatten();
-                    // The ListView copies the text right away, so pointing
-                    // into our row storage is safe.
-                    if let Some(p) = ptr {
-                        di.item.pszText = PWSTR(p as *mut u16);
-                    }
-                }
-            }
-            (ID_TASKS, LVN_ITEMCHANGED) => {
-                let nm = &*(lparam.0 as *const NMLISTVIEW);
-                let selected =
-                    (nm.uNewState & LVIS_SELECTED.0) != 0 && (nm.uOldState & LVIS_SELECTED.0) == 0;
-                if selected && nm.iItem >= 0 {
-                    let path = with_state(|s| {
-                        s.visible
-                            .get(nm.iItem as usize)
-                            .map(|&r| s.rows[r].path.clone())
-                    })
-                    .flatten();
-                    if path.is_some() {
-                        request_history(path);
-                    }
-                }
-            }
-            (ID_TASKS, NM_RCLICK) => {
-                if selected_path().is_some() {
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    let menu = action_menu();
-                    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None);
-                    let _ = DestroyMenu(menu);
-                }
-            }
-            (ID_TASKS, NM_DBLCLK) => {
-                // Double-click shows that task's history and moves focus there.
-                if let Some(lv) = with_state(|s| s.hist_lv) {
-                    let _ = SetFocus(Some(lv));
-                }
-            }
-            (ID_TREE, TVN_SELCHANGEDW) => {
-                let nm = &*(lparam.0 as *const NMTREEVIEWW);
-                let idx = nm.itemNew.lParam.0 as usize;
-                let changed = with_state(|s| match s.folders.get(idx) {
-                    Some(f) if *f != s.folder => {
-                        s.folder = f.clone();
-                        true
-                    }
-                    _ => false,
+    // SAFETY: the caller guarantees `lparam` points at a live NMHDR.
+    let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+    match (hdr.idFrom, hdr.code) {
+        (ID_TASKS | ID_HIST, LVN_GETDISPINFOW) => {
+            // SAFETY: our two ListViews send LVN_GETDISPINFOW with an
+            // NMLVDISPINFOW (which starts with the NMHDR above) that we may
+            // write to until we return. `hdr` is not used after this point.
+            let di = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+            if (di.item.mask & LVIF_TEXT).0 != 0 {
+                let (row, col) = (di.item.iItem as usize, di.item.iSubItem as usize);
+                let id_from = di.hdr.idFrom;
+                let ptr = with_state(|s| match id_from {
+                    ID_TASKS => s
+                        .visible
+                        .get(row)
+                        .and_then(|&r| s.cells[r].get(col))
+                        .map(|v| v.as_ptr()),
+                    _ => s
+                        .hist_visible
+                        .get(row)
+                        .and_then(|&r| s.hist[r].cols.get(col))
+                        .map(|v| v.as_ptr()),
                 })
-                .unwrap_or(false);
-                if changed {
-                    rebuild_visible(None);
-                    request_history(None);
+                .flatten();
+                // The ListView copies the text before this message returns,
+                // and nothing can change our row storage in between (we are
+                // on the UI thread and make no calls back into Windows), so
+                // pointing into it is sound. The ListView never writes
+                // through pszText for LVN_GETDISPINFOW.
+                if let Some(p) = ptr {
+                    di.item.pszText = PWSTR(p.cast_mut());
                 }
             }
-            _ => {}
         }
-        LRESULT(0)
+        (ID_TASKS, LVN_ITEMCHANGED) => {
+            // SAFETY: the task ListView sends LVN_ITEMCHANGED with an
+            // NMLISTVIEW, live until we return; we only read it.
+            let nm = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+            let selected =
+                (nm.uNewState & LVIS_SELECTED.0) != 0 && (nm.uOldState & LVIS_SELECTED.0) == 0;
+            if selected && nm.iItem >= 0 {
+                let path = with_state(|s| {
+                    s.visible
+                        .get(nm.iItem as usize)
+                        .map(|&r| s.rows[r].path.clone())
+                })
+                .flatten();
+                if path.is_some() {
+                    request_history(path);
+                }
+            }
+        }
+        (ID_TASKS, NM_RCLICK) => {
+            if selected_path().is_some() {
+                let mut pt = POINT::default();
+                // SAFETY: `pt` is a writable local.
+                let _ = unsafe { GetCursorPos(&raw mut pt) };
+                let menu = action_menu();
+                // SAFETY: `menu` is the popup we just created and `hwnd` is
+                // our live main window; no pointers are passed.
+                let _ = unsafe {
+                    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None)
+                };
+                // SAFETY: `menu` is ours, not attached to any window, and not
+                // used after this.
+                let _ = unsafe { DestroyMenu(menu) };
+            }
+        }
+        (ID_TASKS, NM_DBLCLK) => {
+            // Double-click shows that task's history and moves focus there.
+            if let Some(lv) = with_state(|s| s.hist_lv) {
+                // SAFETY: plain handle argument; a stale handle only fails.
+                let _ = unsafe { SetFocus(Some(lv)) };
+            }
+        }
+        (ID_TREE, TVN_SELCHANGEDW) => {
+            // SAFETY: the TreeView sends TVN_SELCHANGEDW with an
+            // NMTREEVIEWW, live until we return; we only read it.
+            let nm = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+            let idx = nm.itemNew.lParam.0 as usize;
+            let changed = with_state(|s| match s.folders.get(idx) {
+                Some(f) if *f != s.folder => {
+                    s.folder = f.clone();
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+            if changed {
+                rebuild_visible(None);
+                request_history(None);
+            }
+        }
+        _ => {}
     }
+    LRESULT(0)
 }
 
+/// Main window procedure.
+///
+/// # Safety
+///
+/// Only Windows may call this, with the arguments of a message for our main
+/// window, as registered in `run`. A panic here aborts the process (Rust
+/// does not unwind out of `extern "system"`), so handlers must not rely on
+/// unwinding to restore state.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_SIZE => {
-                layout(hwnd);
-                LRESULT(0)
-            }
-            WM_NOTIFY => on_notify(hwnd, lparam),
-            WM_COMMAND => {
-                on_command(
-                    hwnd,
-                    (wparam.0 & 0xFFFF) as u16,
-                    ((wparam.0 >> 16) & 0xFFFF) as u16,
-                );
-                LRESULT(0)
-            }
-            WM_TIMER if wparam.0 == TIMER_REFRESH => {
-                reload();
-                refresh_history();
-                LRESULT(0)
-            }
-            WM_APP_TASKS => {
-                on_tasks(*Box::from_raw(lparam.0 as *mut TasksMsg));
-                LRESULT(0)
-            }
-            WM_APP_ACTION => {
-                on_action(*Box::from_raw(lparam.0 as *mut ActionMsg));
-                LRESULT(0)
-            }
-            WM_APP_HIST => {
-                on_hist(*Box::from_raw(lparam.0 as *mut HistMsg));
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    match msg {
+        WM_SIZE => {
+            layout(hwnd);
+            LRESULT(0)
         }
+        // SAFETY: Windows delivers WM_NOTIFY with `lparam` pointing at the
+        // sending control's NMHDR-headed struct, which is what on_notify needs.
+        WM_NOTIFY => unsafe { on_notify(hwnd, lparam) },
+        WM_COMMAND => {
+            on_command(
+                hwnd,
+                (wparam.0 & 0xFFFF) as u16,
+                ((wparam.0 >> 16) & 0xFFFF) as u16,
+            );
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_REFRESH => {
+            reload();
+            refresh_history();
+            LRESULT(0)
+        }
+        WM_APP_INBOX => {
+            drain_inbox();
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: no arguments besides the exit code.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: forwards the exact arguments Windows gave us.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

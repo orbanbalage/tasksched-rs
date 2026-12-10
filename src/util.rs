@@ -23,7 +23,8 @@ pub fn ole_date(d: f64) -> String {
         return String::new();
     }
     let mut st = SYSTEMTIME::default();
-    if unsafe { VariantTimeToSystemTime(d, &mut st) } == 0 {
+    // SAFETY: `st` is a valid, writable SYSTEMTIME for the duration of the call.
+    if unsafe { VariantTimeToSystemTime(d, &raw mut st) } == 0 {
         return String::new();
     }
     // Task Scheduler reports 1899-12-30 for tasks that never ran.
@@ -41,13 +42,15 @@ pub fn filetime_local(ft: u64) -> String {
     };
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
-    unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc).is_err() {
-            return String::new();
-        }
-        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
-            return fmt_st(&utc);
-        }
+    // SAFETY: `ft` is a readable FILETIME and `utc` a writable SYSTEMTIME,
+    // both locals that outlive the call.
+    if unsafe { FileTimeToSystemTime(&raw const ft, &raw mut utc) }.is_err() {
+        return String::new();
+    }
+    // SAFETY: None selects the current time zone; `utc` is readable and
+    // `local` writable, both locals that outlive the call.
+    if unsafe { SystemTimeToTzSpecificLocalTime(None, &raw const utc, &raw mut local) }.is_err() {
+        return fmt_st(&utc);
     }
     fmt_st(&local)
 }
