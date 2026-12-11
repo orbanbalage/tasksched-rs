@@ -34,6 +34,9 @@ pub struct TaskList {
 
 pub fn variant_i32(v: i32) -> VARIANT {
     let mut var = VARIANT::default();
+    // SAFETY: a default VARIANT is VT_EMPTY, so the tagged struct is the
+    // active union member; we set the tag and the matching `lVal` together,
+    // and an I4 holds no resources, so nothing leaks or is misread.
     unsafe {
         let inner = &mut *var.Anonymous.Anonymous;
         inner.vt = VT_I4;
@@ -53,6 +56,10 @@ fn state_name(s: TASK_STATE) -> &'static str {
 }
 
 pub fn connect() -> Result<ITaskService> {
+    // SAFETY: the callers' worker threads initialize COM first (and if one
+    // didn't, CoCreateInstance returns CO_E_NOTINITIALIZED rather than
+    // misbehaving). The four empty VARIANTs mean "local machine, current
+    // user" and outlive the call.
     unsafe {
         let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
         let empty = VARIANT::default();
@@ -62,6 +69,8 @@ pub fn connect() -> Result<ITaskService> {
 }
 
 fn row_from(t: &IRegisteredTask, folder: &str) -> TaskRow {
+    // SAFETY: `t` is a live COM interface borrowed for the whole block; the
+    // getters only write to out-parameters the binding owns.
     unsafe {
         TaskRow {
             path: t
@@ -82,6 +91,9 @@ fn row_from(t: &IRegisteredTask, folder: &str) -> TaskRow {
 }
 
 fn walk(folder: &ITaskFolder, out: &mut Vec<TaskRow>, folders: &mut Vec<String>) -> Result<()> {
+    // SAFETY: `folder` and the collections it returns are live COM
+    // interfaces owned by this frame; indices come from their own Count()
+    // and are passed as VT_I4 VARIANTs, as the API expects (1-based).
     unsafe {
         let folder_path = folder.Path()?.display().to_string();
         folders.push(folder_path.clone());
@@ -109,6 +121,7 @@ pub fn list_all() -> Result<TaskList> {
     let t0 = Instant::now();
     let svc = connect()?;
     let connect_time = t0.elapsed();
+    // SAFETY: `svc` is a connected service and the BSTR outlives the call.
     let root = unsafe { svc.GetFolder(&BSTR::from("\\"))? };
     let mut rows = Vec::new();
     let mut folders = Vec::new();
@@ -154,6 +167,7 @@ impl Action {
 
 fn get_task(svc: &ITaskService, path: &str) -> Result<IRegisteredTask> {
     let (folder, name) = split_path(path);
+    // SAFETY: `svc` is a connected service; the BSTRs outlive each call.
     unsafe {
         svc.GetFolder(&BSTR::from(folder))?
             .GetTask(&BSTR::from(name))
@@ -171,6 +185,9 @@ pub fn read_task(svc: &ITaskService, path: &str) -> Result<Option<TaskRow>> {
 }
 
 pub fn apply(svc: &ITaskService, path: &str, action: Action) -> Result<()> {
+    // SAFETY: `svc` is a connected service; every BSTR and VARIANT argument
+    // is a temporary that outlives its call, and the returned interfaces are
+    // owned (released on drop).
     unsafe {
         match action {
             Action::Delete => {

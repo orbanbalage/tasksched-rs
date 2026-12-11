@@ -136,7 +136,7 @@ pub struct TaskSpec {
 
 fn get_bstr(f: impl FnOnce(*mut BSTR) -> Result<()>) -> String {
     let mut b = BSTR::new();
-    match f(&mut b) {
+    match f(&raw mut b) {
         Ok(()) => b.display().to_string(),
         Err(_) => String::new(),
     }
@@ -144,7 +144,7 @@ fn get_bstr(f: impl FnOnce(*mut BSTR) -> Result<()>) -> String {
 
 fn get_bool(f: impl FnOnce(*mut VARIANT_BOOL) -> Result<()>) -> bool {
     let mut v = VARIANT_BOOL(0);
-    f(&mut v).is_ok() && v.0 != 0
+    f(&raw mut v).is_ok() && v.0 != 0
 }
 
 fn vb(b: bool) -> VARIANT_BOOL {
@@ -157,6 +157,7 @@ impl BstrVariant {
     fn new(s: &str) -> Self {
         let mut v = VARIANT::default();
         if !s.is_empty() {
+            // SAFETY: a defaulted VARIANT is VT_EMPTY; we set the tag and its matching BSTR field together, and Drop frees it with VariantClear.
             unsafe {
                 let inner = &mut *v.Anonymous.Anonymous;
                 inner.vt = VT_BSTR;
@@ -168,8 +169,9 @@ impl BstrVariant {
 }
 impl Drop for BstrVariant {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is either VT_EMPTY or the VT_BSTR we built in `new`, so VariantClear frees exactly what we own.
         unsafe {
-            let _ = VariantClear(&mut self.0);
+            let _ = VariantClear(&raw mut self.0);
         }
     }
 }
@@ -243,24 +245,25 @@ fn describe(kind: TriggerKind, start: &str, interval: i16, days: i16) -> String 
 }
 
 fn summarize_trigger(t: &ITrigger) -> String {
+    // SAFETY: COM calls on a live ITrigger; out-params are locals that outlive each call, and cast() checks the interface before use.
     unsafe {
         let mut ty = TASK_TRIGGER_TYPE2::default();
-        let _ = t.Type(&mut ty);
+        let _ = t.Type(&raw mut ty);
         let start = get_bstr(|p| t.StartBoundary(p));
         let mut s = match ty {
             TASK_TRIGGER_TIME => describe(TriggerKind::OneTime, &start, 1, 0),
             TASK_TRIGGER_DAILY => {
                 let mut n = 1i16;
                 if let Ok(d) = t.cast::<IDailyTrigger>() {
-                    let _ = d.DaysInterval(&mut n);
+                    let _ = d.DaysInterval(&raw mut n);
                 }
                 describe(TriggerKind::Daily, &start, n, 0)
             }
             TASK_TRIGGER_WEEKLY => {
                 let (mut n, mut days) = (1i16, 0i16);
                 if let Ok(w) = t.cast::<IWeeklyTrigger>() {
-                    let _ = w.WeeksInterval(&mut n);
-                    let _ = w.DaysOfWeek(&mut days);
+                    let _ = w.WeeksInterval(&raw mut n);
+                    let _ = w.DaysOfWeek(&raw mut days);
                 }
                 describe(TriggerKind::Weekly, &start, n, days)
             }
@@ -305,6 +308,7 @@ fn logon_label(t: TASK_LOGON_TYPE) -> &'static str {
 }
 
 fn current_user(svc: &ITaskService) -> String {
+    // SAFETY: plain getters on a connected ITaskService; the returned BSTRs are owned.
     unsafe {
         let domain = svc
             .ConnectedDomain()
@@ -350,6 +354,7 @@ pub fn new_spec(svc: &ITaskService, folder: &str) -> TaskSpec {
 
 fn get_definition(svc: &ITaskService, path: &str) -> Result<ITaskDefinition> {
     let (folder, name) = split_path(path);
+    // SAFETY: COM calls on a connected ITaskService with owned BSTR arguments.
     unsafe {
         svc.GetFolder(&BSTR::from(folder))?
             .GetTask(&BSTR::from(name))?
@@ -360,14 +365,15 @@ fn get_definition(svc: &ITaskService, path: &str) -> Result<ITaskDefinition> {
 pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
     let def = get_definition(svc, path)?;
     let (folder, name) = split_path(path);
+    // SAFETY: COM getters on a live ITaskDefinition; every out-param is a local that outlives its call, and cast() checks each interface.
     unsafe {
         let reg = def.RegistrationInfo()?;
         let pr = def.Principal()?;
         let st = def.Settings()?;
         let mut logon = TASK_LOGON_TYPE::default();
-        let _ = pr.LogonType(&mut logon);
+        let _ = pr.LogonType(&raw mut logon);
         let mut level = TASK_RUNLEVEL_TYPE::default();
-        let _ = pr.RunLevel(&mut level);
+        let _ = pr.RunLevel(&raw mut level);
         let mut user = get_bstr(|p| pr.UserId(p));
         if user.is_empty() {
             user = get_bstr(|p| pr.GroupId(p));
@@ -376,7 +382,7 @@ pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
         let mut triggers = Vec::new();
         let tc = def.Triggers()?;
         let mut n = 0;
-        tc.Count(&mut n)?;
+        tc.Count(&raw mut n)?;
         for i in 1..=n {
             if let Ok(t) = tc.get_Item(i) {
                 triggers.push(TriggerSpec::Existing {
@@ -389,7 +395,7 @@ pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
         let mut actions = Vec::new();
         let ac = def.Actions()?;
         let mut n = 0;
-        ac.Count(&mut n)?;
+        ac.Count(&raw mut n)?;
         for i in 1..=n {
             let Ok(a) = ac.get_Item(i) else { continue };
             let mut spec = ActionSpec {
@@ -403,7 +409,7 @@ pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
                 spec.dir = get_bstr(|p| e.WorkingDirectory(p));
             } else {
                 let mut ty = TASK_ACTION_TYPE::default();
-                let _ = a.Type(&mut ty);
+                let _ = a.Type(&raw mut ty);
                 spec.other = match ty {
                     TASK_ACTION_COM_HANDLER => "Custom handler (COM), kept as is".into(),
                     TASK_ACTION_SEND_EMAIL => "Send an e-mail (deprecated), kept as is".into(),
@@ -442,6 +448,7 @@ pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
 
 /// Saves the spec and returns the task's full path.
 pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
+    // SAFETY: COM calls on a connected ITaskService and the definition it returned, on this worker thread only; BSTR/VARIANT arguments are owned locals that outlive each call.
     unsafe {
         let def = match &spec.path {
             Some(p) => get_definition(svc, p)?,
@@ -480,7 +487,7 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
         // Triggers: drop removed ones (highest index first), then add new.
         let tc = def.Triggers()?;
         let mut n = 0;
-        tc.Count(&mut n)?;
+        tc.Count(&raw mut n)?;
         let keep: Vec<i32> = spec
             .triggers
             .iter()
@@ -540,7 +547,7 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
             }
         }
         let mut n = 0;
-        ac.Count(&mut n)?;
+        ac.Count(&raw mut n)?;
         let keep: Vec<i32> = spec.actions.iter().filter_map(|a| a.existing).collect();
         for i in (1..=n).rev() {
             if !keep.contains(&i) {
@@ -560,7 +567,7 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
 
         // Register under the principal's own account and logon type.
         let mut logon = TASK_LOGON_TYPE::default();
-        let _ = pr.LogonType(&mut logon);
+        let _ = pr.LogonType(&raw mut logon);
         let user = get_bstr(|p| pr.UserId(p));
         let user_v = BstrVariant::new(&user);
         let pass_v = BstrVariant::new(if spec.needs_password {

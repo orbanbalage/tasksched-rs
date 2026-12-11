@@ -97,6 +97,7 @@ pub fn current() -> Option<HWND> {
 }
 
 fn text(h: HWND) -> String {
+    // SAFETY: `buf` is sized from GetWindowTextLengthW plus the NUL, and GetWindowTextW never writes past its length.
     unsafe {
         let n = GetWindowTextLengthW(h).max(0) as usize;
         let mut buf = vec![0u16; n + 1];
@@ -107,23 +108,27 @@ fn text(h: HWND) -> String {
 
 fn set_text(h: HWND, s: &str) {
     let w = wide(s);
+    // SAFETY: `w` is a NUL-terminated UTF-16 buffer that outlives the call.
     unsafe {
         let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
     }
 }
 
 fn checked(h: HWND) -> bool {
+    // SAFETY: BM_GETCHECK carries no pointers; a stale handle just returns 0.
     unsafe { SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize }
 }
 
 fn set_checked(h: HWND, on: bool) {
     let v = if on { BST_CHECKED } else { BST_UNCHECKED };
+    // SAFETY: BM_SETCHECK carries only integers.
     unsafe {
         SendMessageW(h, BM_SETCHECK, Some(WPARAM(v.0 as usize)), None);
     }
 }
 
 fn list_selection(lv: HWND) -> Option<usize> {
+    // SAFETY: LVM_GETNEXTITEM carries only integers.
     let i = unsafe {
         SendMessageW(
             lv,
@@ -137,6 +142,7 @@ fn list_selection(lv: HWND) -> Option<usize> {
 }
 
 fn fill_list(lv: HWND, items: &[String]) {
+    // SAFETY: each LVITEMW and its text buffer are locals that outlive the SendMessageW call; the ListView copies the text.
     unsafe {
         SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
         for (i, s) in items.iter().enumerate() {
@@ -151,7 +157,7 @@ fn fill_list(lv: HWND, items: &[String]) {
                 lv,
                 LVM_INSERTITEMW,
                 None,
-                Some(LPARAM(&item as *const _ as isize)),
+                Some(LPARAM((&raw const item) as isize)),
             );
         }
     }
@@ -171,7 +177,10 @@ impl Builder {
         v * self.scale / 96
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors CreateWindowExW's own parameters"
+    )]
     fn make(
         &mut self,
         ex: WINDOW_EX_STYLE,
@@ -185,6 +194,7 @@ impl Builder {
         id: u16,
     ) -> HWND {
         let t = wide(label);
+        // SAFETY: `t` is NUL-terminated and outlives the call; `parent` is our live dialog window.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex,
@@ -203,6 +213,7 @@ impl Builder {
             .unwrap_or_default()
         };
         if !self.font.is_invalid() {
+            // SAFETY: WM_SETFONT carries a font handle and a flag, no pointers.
             unsafe {
                 SendMessageW(
                     hwnd,
@@ -284,6 +295,7 @@ impl Builder {
             h,
             id,
         );
+        // SAFETY: the column struct and its text are locals that outlive SendMessageW; the ListView copies them.
         unsafe {
             let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
             SendMessageW(
@@ -303,7 +315,7 @@ impl Builder {
                 lv,
                 LVM_INSERTCOLUMNW,
                 Some(WPARAM(0)),
-                Some(LPARAM(&col as *const _ as isize)),
+                Some(LPARAM((&raw const col) as isize)),
             );
         }
         lv
@@ -315,12 +327,13 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
     if current().is_some() {
         return;
     }
+    // SAFETY: every struct and UTF-16 buffer passed below is a local that outlives the call that reads it, and all windows are created and used on this UI thread.
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_TAB_CLASSES | ICC_DATE_CLASSES,
         };
-        let _ = InitCommonControlsEx(&icc);
+        let _ = InitCommonControlsEx(&raw const icc);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("TaskSchedProps");
         let wc = WNDCLASSEXW {
@@ -332,7 +345,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _),
             ..Default::default()
         };
-        RegisterClassExW(&wc); // fails harmlessly if already registered
+        RegisterClassExW(&raw const wc); // fails harmlessly if already registered
 
         let scale = GetDpiForWindow(owner).max(96) as i32;
         let px = |v: i32| v * scale / 96;
@@ -343,7 +356,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
         let t = wide(&title);
         // Centre on the owner.
         let mut orc = RECT::default();
-        let _ = GetWindowRect(owner, &mut orc);
+        let _ = GetWindowRect(owner, &raw mut orc);
         let (w, h) = (px(640), px(600));
         let x = orc.left + ((orc.right - orc.left) - w) / 2;
         let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
@@ -394,7 +407,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 tab,
                 TCM_INSERTITEMW,
                 Some(WPARAM(i)),
-                Some(LPARAM(&item as *const _ as isize)),
+                Some(LPARAM((&raw const item) as isize)),
             );
         }
 
@@ -681,6 +694,7 @@ fn show_page(page: usize) {
         if p == usize::MAX {
             continue;
         }
+        // SAFETY: ShowWindow takes a handle and a flag; a stale handle only fails.
         unsafe {
             let _ = ShowWindow(h, if p == page { SW_SHOW } else { SW_HIDE });
         }
@@ -711,6 +725,7 @@ fn refresh_lists() {
 }
 
 fn selected_kind() -> TriggerKind {
+    // SAFETY: CB_GETCURSEL carries no pointers.
     let i =
         with_dlg(|d| unsafe { SendMessageW(d.trig_kind, CB_GETCURSEL, None, None).0 }).unwrap_or(0);
     TriggerKind::ALL
@@ -722,6 +737,7 @@ fn selected_kind() -> TriggerKind {
 /// Enables only the inputs that matter for the chosen trigger type.
 fn on_kind_changed() {
     let kind = selected_kind();
+    // SAFETY: EnableWindow takes a handle and a flag; a stale handle only fails.
     with_dlg(|d| unsafe {
         let _ = EnableWindow(d.trig_date, kind.has_start());
         let _ = EnableWindow(d.trig_time, kind.has_start());
@@ -742,13 +758,15 @@ fn on_kind_changed() {
 }
 
 fn picker_time(h: HWND) -> SYSTEMTIME {
+    // SAFETY: takes no arguments.
     let mut st = unsafe { GetLocalTime() };
+    // SAFETY: DTM_GETSYSTEMTIME writes one SYSTEMTIME into `st`, a local that outlives the call.
     unsafe {
         SendMessageW(
             h,
             DTM_GETSYSTEMTIME,
             None,
-            Some(LPARAM(&mut st as *mut _ as isize)),
+            Some(LPARAM((&raw mut st) as isize)),
         );
     }
     st
@@ -881,7 +899,8 @@ fn browse() {
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
         ..Default::default()
     };
-    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+    // SAFETY: `ofn` points at `file` and `filter`, locals that outlive this modal call, and nMaxFile is `file`'s length.
+    if unsafe { GetOpenFileNameW(&raw mut ofn) }.as_bool() {
         let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
         let mut p = String::from_utf16_lossy(&file[..n]);
         if p.contains(' ') {
@@ -894,6 +913,7 @@ fn browse() {
 fn message(text: &str, icon: MESSAGEBOX_STYLE) {
     let hwnd = current().unwrap_or_default();
     let t = wide(text);
+    // SAFETY: `t` is NUL-terminated UTF-16 and outlives this modal call.
     unsafe {
         MessageBoxW(
             Some(hwnd),
@@ -947,6 +967,7 @@ fn submit() {
         };
         if problem.is_none() {
             (d.save_tx)(Box::new(s.clone()));
+            // SAFETY: EnableWindow takes a handle and a flag.
             unsafe {
                 let _ = EnableWindow(d.ok, false);
             }
@@ -966,6 +987,7 @@ pub fn on_saved(result: &Result<String, String>) {
     match result {
         Ok(_) => close(),
         Err(e) => {
+            // SAFETY: EnableWindow takes a handle and a flag.
             with_dlg(|d| unsafe {
                 let _ = EnableWindow(d.ok, true);
                 set_text(
@@ -992,6 +1014,7 @@ pub fn on_saved(result: &Result<String, String>) {
 
 fn close() {
     if let Some((hwnd, owner)) = with_dlg(|d| (d.hwnd, d.owner)) {
+        // SAFETY: both handles are ours; the dialog is destroyed once, from its own thread.
         unsafe {
             // Re-enable the owner first so Windows gives it the focus back.
             let _ = EnableWindow(owner, true);
@@ -1001,6 +1024,7 @@ fn close() {
 }
 
 unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: Windows calls this on the UI thread with the message's own arguments. For WM_NOTIFY `lparam` points at an NMHDR (or the larger struct its code implies, from our own controls) that is live until we return; everything else forwards or carries integers.
     unsafe {
         match msg {
             WM_COMMAND => {

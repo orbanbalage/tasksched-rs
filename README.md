@@ -55,3 +55,19 @@ Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch
 - XML import/export and an installer are still to come (rest of step 4).
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
+
+## Unsafe code policy
+
+Nearly all `unsafe` here is Win32/COM FFI. Clippy enforces the rules (see `[lints]` in `Cargo.toml` and `clippy.toml`):
+
+- Every `unsafe` block needs a `// SAFETY:` comment saying why it is sound, and every `unsafe fn` a `# Safety` section.
+- APIs tied to real Rust memory-safety bugs in Microsoft's FORGE lab report (Nov 2026) are banned: unchecked UTF-8 and slice access, `Vec::set_len`, `mem::zeroed`/`transmute`, `env::set_var`, and `process::exit`. A justified use needs `#[expect(clippy::disallowed_methods, reason = "...")]`.
+- Never pass pointers through window messages: any process on the desktop can post to our window. Workers queue results in `INBOX` and post a bare wake-up.
+- Validate sizes and union tags the OS hands back before reading them (see `history::render`).
+
+Run the same check as CI from any OS:
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+```
