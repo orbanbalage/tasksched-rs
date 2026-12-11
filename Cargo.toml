@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Fast, non-blocking front end for the Windows Task Scheduler (read-only prototype)"
 license = "MIT"
+default-run = "tasksched"
 
 [dependencies]
 windows = { version = "0.101", features = [
@@ -33,3 +34,36 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Unsafe-code hygiene. Every `unsafe` block needs a `// SAFETY:` comment and
+# every `unsafe fn` a `# Safety` doc section. See clippy.toml for the
+# APIs that are banned outright (patterns from Microsoft's FORGE lab report on
+# Rust memory-safety bugs, Nov 2026).
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unnecessary_safety_comment = "deny"
+unnecessary_safety_doc = "deny"
+missing_safety_doc = "deny"
+# Any lint we silence must say why.
+allow_attributes_without_reason = "deny"
+# Raw-pointer and cast hygiene.
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+as_ptr_cast_mut = "deny"
+borrow_as_ptr = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+fn_to_numeric_cast_any = "deny"
+# Memory and panic safety (FORGE pattern 1: broken invariants on early exit).
+mem_forget = "deny"
+uninit_vec = "deny"
+uninit_assumed_init = "deny"
+# FORGE pattern 3: process-wide state. `process::exit` skips destructors and
+# races thread-local teardown; return an ExitCode from main instead.
+exit = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"

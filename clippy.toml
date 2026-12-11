@@ -1,0 +1,29 @@
+# Unsafe-code policy. See [lints] in Cargo.toml.
+
+# Accept the SAFETY comment above the statement or attributes that contain
+# the unsafe block (e.g. `// SAFETY: ...` above `let x = unsafe { .. };`).
+accept-comment-above-statement = true
+accept-comment-above-attributes = true
+
+# APIs that the FORGE lab report (Microsoft, Nov 2026) tied to real memory
+# safety bugs in Rust. If one is truly needed, add
+# `#[expect(clippy::disallowed_methods, reason = "...")]` with the argument for
+# why it is sound.
+disallowed-methods = [
+  # Pattern 2: trusting data to already be valid. Validate instead.
+  { path = "std::str::from_utf8_unchecked", reason = "validate with str::from_utf8 (FORGE pattern 2)" },
+  { path = "std::str::from_utf8_unchecked_mut", reason = "validate with str::from_utf8_mut (FORGE pattern 2)" },
+  { path = "std::string::String::from_utf8_unchecked", reason = "validate with String::from_utf8 (FORGE pattern 2)" },
+  # Unchecked indexing relies on an earlier bounds check staying true.
+  { path = "slice::get_unchecked", reason = "use .get() / indexing (FORGE: unchecked access after a check)" },
+  { path = "slice::get_unchecked_mut", reason = "use .get_mut() / indexing (FORGE: unchecked access after a check)" },
+  # Pattern 1: invariants broken across a possible early exit.
+  { path = "std::vec::Vec::set_len", reason = "write elements first, or use a drop guard (FORGE pattern 1)" },
+  { path = "std::mem::zeroed", reason = "use Default or MaybeUninit with a written argument" },
+  { path = "std::mem::uninitialized", reason = "always UB for most types" },
+  { path = "std::mem::transmute", reason = "use a typed conversion; justify any transmute with #[expect]" },
+  # Pattern 3: process-wide state shared with other threads and C code.
+  { path = "std::env::set_var", reason = "process-global environment races with other threads (FORGE pattern 3)" },
+  { path = "std::env::remove_var", reason = "process-global environment races with other threads (FORGE pattern 3)" },
+  { path = "std::process::exit", reason = "skips destructors and races thread-local teardown (FORGE pattern 3); return ExitCode" },
+]
