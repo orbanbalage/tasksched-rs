@@ -10,7 +10,8 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, SetBkColor,
+    COLOR_WINDOW, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SetBkColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -445,7 +446,10 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 WS_EX_CONTROLPARENT,
                 page_class,
                 PCWSTR::null(),
-                WS_CHILD | WS_CLIPCHILDREN | if i == 0 { WS_VISIBLE } else { WINDOW_STYLE(0) },
+                WS_CHILD
+                    | WS_CLIPCHILDREN
+                    | WS_CLIPSIBLINGS
+                    | if i == 0 { WS_VISIBLE } else { WINDOW_STYLE(0) },
                 ox,
                 oy,
                 area.right - area.left,
@@ -736,7 +740,7 @@ fn current_spec_is_new() -> bool {
 }
 
 fn show_page(page: usize) {
-    let Some(pages) = with_dlg(|d| d.pages.clone()) else {
+    let Some((dlg, pages)) = with_dlg(|d| (d.hwnd, d.pages.clone())) else {
         return;
     };
     for (h, p) in pages {
@@ -747,6 +751,17 @@ fn show_page(page: usize) {
         unsafe {
             let _ = ShowWindow(h, if p == page { SW_SHOW } else { SW_HIDE });
         }
+    }
+    // Repaint the dialog and every control now, so the old page's pixels
+    // are gone before the new page is seen.
+    // SAFETY: `dlg` is our dialog window; no update rectangle or region.
+    unsafe {
+        let _ = RedrawWindow(
+            Some(dlg),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -1088,6 +1103,20 @@ unsafe extern "system" fn pageproc(
                 Ok(dlg) => SendMessageW(dlg, msg, Some(wparam), Some(lparam)),
                 Err(_) => LRESULT(0),
             }
+        },
+        // Paint the whole panel ourselves, so nothing from another page or
+        // the tab control underneath can show through.
+        // SAFETY: `wparam` is the panel's HDC, valid during this message;
+        // `rc` is a local; the system colour brush needs no freeing.
+        WM_ERASEBKGND => unsafe {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &raw mut rc);
+            FillRect(
+                HDC(wparam.0 as _),
+                &raw const rc,
+                GetSysColorBrush(COLOR_WINDOW),
+            );
+            LRESULT(1)
         },
         // SAFETY: `wparam` is the control's HDC, valid during this message;
         // the system colour brush needs no freeing.
