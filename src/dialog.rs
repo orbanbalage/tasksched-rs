@@ -169,7 +169,11 @@ struct Builder {
     font: HFONT,
     scale: i32,
     page: usize,
-    pages: Vec<(HWND, usize)>,
+    /// One panel per tab page; a page's controls are children of its panel,
+    /// so switching tabs only hides and shows the panels.
+    panels: Vec<HWND>,
+    /// Top-left of the panels in dialog pixels.
+    origin: (i32, i32),
 }
 
 impl Builder {
@@ -194,18 +198,23 @@ impl Builder {
         id: u16,
     ) -> HWND {
         let t = wide(label);
-        // SAFETY: `t` is NUL-terminated and outlives the call; `parent` is our live dialog window.
+        // Page controls go on their page's panel, in the panel's coordinates.
+        let (parent, dx, dy) = match self.panels.get(self.page) {
+            Some(&panel) => (panel, self.origin.0, self.origin.1),
+            None => (self.parent, 0, 0),
+        };
+        // SAFETY: `t` is NUL-terminated and outlives the call; `parent` is our live dialog or one of its panels.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex,
                 class,
                 PCWSTR(t.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                self.px(x),
-                self.px(y),
+                self.px(x) - dx,
+                self.px(y) - dy,
                 self.px(w),
                 self.px(h),
-                Some(self.parent),
+                Some(parent),
                 Some(HMENU(id as usize as _)),
                 None,
                 None,
@@ -223,7 +232,6 @@ impl Builder {
                 );
             }
         }
-        self.pages.push((hwnd, self.page));
         hwnd
     }
 
@@ -346,6 +354,17 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             ..Default::default()
         };
         RegisterClassExW(&raw const wc); // fails harmlessly if already registered
+        let page_class = w!("TaskSchedPage");
+        let pc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(pageproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: page_class,
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as _),
+            ..Default::default()
+        };
+        RegisterClassExW(&raw const pc);
 
         let scale = GetDpiForWindow(owner).max(96) as i32;
         let px = |v: i32| v * scale / 96;
@@ -381,8 +400,9 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             parent: hwnd,
             font,
             scale,
-            page: 0,
-            pages: Vec::new(),
+            page: usize::MAX,
+            panels: Vec::new(),
+            origin: (0, 0),
         };
         let tab = b.make(
             WINDOW_EX_STYLE::default(),
@@ -395,7 +415,6 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             500,
             ID_TAB,
         );
-        b.pages.pop(); // the tab control itself is on every page
         for (i, name) in PAGES.iter().enumerate() {
             let mut t = wide(name);
             let item = TCITEMW {
@@ -410,6 +429,36 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 Some(LPARAM((&raw const item) as isize)),
             );
         }
+
+        // The tab's page area, in dialog coordinates.
+        let mut area = RECT::default();
+        let _ = GetClientRect(tab, &raw mut area);
+        SendMessageW(
+            tab,
+            TCM_ADJUSTRECT,
+            Some(WPARAM(0)),
+            Some(LPARAM((&raw mut area) as isize)),
+        );
+        let (ox, oy) = (area.left + px(8), area.top + px(8));
+        for i in 0..PAGES.len() {
+            let panel = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                page_class,
+                PCWSTR::null(),
+                WS_CHILD | WS_CLIPCHILDREN | if i == 0 { WS_VISIBLE } else { WINDOW_STYLE(0) },
+                ox,
+                oy,
+                area.right - area.left,
+                area.bottom - area.top,
+                Some(hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default();
+            b.panels.push(panel);
+        }
+        b.origin = (ox, oy);
 
         let (x0, y0, fw) = (24, 48, 576);
 
@@ -633,7 +682,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
         set_checked(stop_on_battery, spec.stop_on_battery);
         set_checked(wake, spec.wake);
 
-        let pages = std::mem::take(&mut b.pages);
+        let pages: Vec<(HWND, usize)> = b.panels.iter().copied().zip(0..).collect();
         DLG.with(|d| {
             *d.borrow_mut() = Some(Dlg {
                 hwnd,
@@ -1020,6 +1069,34 @@ fn close() {
             let _ = EnableWindow(owner, true);
             let _ = DestroyWindow(hwnd);
         }
+    }
+}
+
+/// Tab page panel: hands its controls' notifications to the dialog and gives
+/// labels and checkboxes the panel's background.
+unsafe extern "system" fn pageproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        // SAFETY: forwards the exact arguments Windows gave us to our own
+        // dialog window, on the same thread, while they are still live.
+        WM_COMMAND | WM_NOTIFY => unsafe {
+            match GetParent(hwnd) {
+                Ok(dlg) => SendMessageW(dlg, msg, Some(wparam), Some(lparam)),
+                Err(_) => LRESULT(0),
+            }
+        },
+        // SAFETY: `wparam` is the control's HDC, valid during this message;
+        // the system colour brush needs no freeing.
+        WM_CTLCOLORSTATIC => unsafe {
+            SetBkColor(HDC(wparam.0 as _), COLORREF(GetSysColor(COLOR_WINDOW)));
+            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
+        },
+        // SAFETY: forwards the exact arguments Windows gave us.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
