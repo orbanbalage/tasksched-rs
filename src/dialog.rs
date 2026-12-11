@@ -449,9 +449,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 // No WS_CLIPCHILDREN: a group box never paints its own
                 // inside, so the panel must paint under it or the previous
                 // page's pixels stay there.
-                WS_CHILD
-                    | WS_CLIPSIBLINGS
-                    | if i == 0 { WS_VISIBLE } else { WINDOW_STYLE(0) },
+                WS_CHILD | WS_CLIPSIBLINGS | if i == 0 { WS_VISIBLE } else { WINDOW_STYLE(0) },
                 ox,
                 oy,
                 area.right - area.left,
