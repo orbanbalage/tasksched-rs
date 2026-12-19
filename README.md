@@ -44,13 +44,15 @@ Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch
 ## Using it
 
 - Pick a folder on the left. Selecting a folder shows the History of all tasks; selecting a task shows its own History.
-- **Action** menu, or right-click a task: Run, End, Enable, Disable, Delete, Refresh.
-- Keyboard: **Enter** runs and **Del** deletes the selected task (with a confirmation), **F5** refreshes, **Tab** moves between panes.
+- **Action** menu, or right-click a task: Create Task, Properties, Run, End, Enable, Disable, Delete, Refresh.
+- **Create Task** (Ctrl+N) and **Properties** (double-click a task) open a dialog with General, Triggers, Actions and Settings tabs. Editing keeps any settings the dialog doesn't show (repetition, event triggers, network conditions and so on). Triggers you can add: one time, daily, weekly, at log on, at startup. Existing triggers of other kinds are kept and can be deleted.
+- Keyboard: **Enter** runs and **Del** deletes the selected task (with a confirmation), **Ctrl+N** creates a task, **F5** refreshes, **Tab** moves between panes.
 - Changing tasks in system folders needs an administrator terminal; otherwise you get an "access denied" message.
 
 ## Known limits
 
-- Creating and editing tasks is not there yet (that is step 4).
+- The dialog can't yet edit an existing trigger in place (delete it and add a new one), add monthly, event or idle triggers, or change the account a task runs as.
+- XML import/export and an installer are still to come (rest of step 4).
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
 

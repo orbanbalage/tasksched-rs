@@ -22,11 +22,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, VK_DELETE, VK_F5, VK_RETURN,
+    GetFocus, GetKeyState, VK_CONTROL, VK_DELETE, VK_F5, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
+use crate::definition::{self, TaskSpec};
+use crate::dialog;
 use crate::history::{self, HistEvent};
 use crate::tasks::{self, Action, TaskList, TaskRow};
 use crate::util::wide;
@@ -50,6 +52,8 @@ const IDM_DISABLE: u16 = 204;
 const IDM_DELETE: u16 = 205;
 const IDM_REFRESH: u16 = 206;
 const IDM_EXIT: u16 = 207;
+const IDM_CREATE: u16 = 208;
+const IDM_PROPERTIES: u16 = 209;
 
 const TIMER_REFRESH: usize = 1;
 const REFRESH_EVERY_MS: u32 = 5000;
@@ -61,7 +65,15 @@ static HIST_GEN: AtomicU64 = AtomicU64::new(0);
 enum Cmd {
     Reload,
     Act(String, Action),
+    /// Defaults for a new task in this folder.
+    NewSpec(String),
+    /// Read a task's definition for the Properties dialog.
+    Load(String),
+    Save(Box<TaskSpec>),
 }
+
+struct SpecMsg(Result<TaskSpec, String>);
+struct SavedMsg(Result<String, String>);
 
 struct TasksMsg(Result<TaskList, String>);
 struct ActionMsg {
@@ -88,6 +100,8 @@ enum UiMsg {
     Tasks(TasksMsg),
     Action(ActionMsg),
     Hist(HistMsg),
+    Spec(SpecMsg),
+    Saved(SavedMsg),
 }
 
 /// Worker results in arrival order. Workers push, then post `WM_APP_INBOX`;
@@ -119,6 +133,8 @@ struct State {
     first_load: bool,
     reload_pending: bool,
     cmd_tx: Sender<Cmd>,
+    font: HFONT,
+    main: HWND,
 
     hist: Vec<HistRow>,
     hist_visible: Vec<usize>,
@@ -173,6 +189,8 @@ fn drain_inbox() {
             Some(UiMsg::Tasks(m)) => on_tasks(m),
             Some(UiMsg::Action(m)) => on_action(m),
             Some(UiMsg::Hist(m)) => on_hist(m),
+            Some(UiMsg::Spec(m)) => on_spec(m),
+            Some(UiMsg::Saved(m)) => on_saved(m),
         }
     }
 }
@@ -366,6 +384,8 @@ pub fn run(start: Instant) {
                 first_load: true,
                 reload_pending: true,
                 cmd_tx,
+                font,
+                main: hwnd,
                 hist: Vec::new(),
                 hist_visible: Vec::new(),
                 hist_filter: String::new(),
@@ -397,7 +417,16 @@ pub fn run(start: Instant) {
 
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_KEYDOWN && handle_key(hwnd, msg.wParam.0 as u16) {
+            if let Some(d) = dialog::current() {
+                // One Esc closes the dialog from any tab or control.
+                if dialog::handle_escape(&msg) {
+                    continue;
+                }
+                // Tab and Enter inside the Create/Properties dialog.
+                if IsDialogMessageW(d, &raw const msg).as_bool() {
+                    continue;
+                }
+            } else if msg.message == WM_KEYDOWN && handle_key(hwnd, msg.wParam.0 as u16) {
                 continue;
             }
             if IsDialogMessageW(hwnd, &raw const msg).as_bool() {
@@ -417,6 +446,10 @@ fn handle_key(hwnd: HWND, vk: u16) -> bool {
     let focus_on_tasks = unsafe { GetFocus() } == tasks_lv;
     let cmd = match vk {
         v if v == VK_F5.0 => IDM_REFRESH,
+        // SAFETY: takes a virtual-key code only.
+        v if v == u16::from(b'N') && unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0 => {
+            IDM_CREATE
+        }
         v if v == VK_RETURN.0 && focus_on_tasks => IDM_RUN,
         v if v == VK_DELETE.0 && focus_on_tasks => IDM_DELETE,
         _ => return false,
@@ -453,6 +486,14 @@ fn action_menu() -> HMENU {
     // SAFETY: `m` is a fresh popup menu and the labels are static `w!` literals.
     unsafe {
         let m = CreatePopupMenu().unwrap_or_default();
+        let _ = AppendMenuW(
+            m,
+            MF_STRING,
+            IDM_CREATE as usize,
+            w!("&Create Task…\tCtrl+N"),
+        );
+        let _ = AppendMenuW(m, MF_STRING, IDM_PROPERTIES as usize, w!("&Properties…"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m, MF_STRING, IDM_RUN as usize, w!("&Run\tEnter"));
         let _ = AppendMenuW(m, MF_STRING, IDM_END as usize, w!("&End"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -506,6 +547,27 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
             Cmd::Reload => {
                 let r = tasks::list_all().map_err(|e| e.to_string());
                 post(hwnd, UiMsg::Tasks(TasksMsg(r)));
+            }
+            Cmd::NewSpec(folder) => {
+                let r = match &svc {
+                    Some(s) => Ok(definition::new_spec(s, &folder)),
+                    None => Err("Could not connect to the Task Scheduler service".to_string()),
+                };
+                post(hwnd, UiMsg::Spec(SpecMsg(r)));
+            }
+            Cmd::Load(path) => {
+                let r = match &svc {
+                    Some(s) => definition::load(s, &path).map_err(|e| e.message().to_string()),
+                    None => Err("Could not connect to the Task Scheduler service".to_string()),
+                };
+                post(hwnd, UiMsg::Spec(SpecMsg(r)));
+            }
+            Cmd::Save(spec) => {
+                let r = match &svc {
+                    Some(s) => definition::save(s, &spec).map_err(|e| e.message().to_string()),
+                    None => Err("Could not connect to the Task Scheduler service".to_string()),
+                };
+                post(hwnd, UiMsg::Saved(SavedMsg(r)));
             }
             Cmd::Act(path, action) => {
                 let result = match &svc {
@@ -1245,6 +1307,24 @@ fn on_command(hwnd: HWND, id: u16, code: u16) {
             reload();
             return;
         }
+        IDM_CREATE => {
+            with_state(|s| {
+                s.tasks_status = "Opening Create Task…".into();
+                let _ = s.cmd_tx.send(Cmd::NewSpec(s.folder.clone()));
+            });
+            refresh_status();
+            return;
+        }
+        IDM_PROPERTIES => {
+            if let Some(path) = selected_path() {
+                with_state(|s| {
+                    s.tasks_status = format!("Opening {}…", tasks::split_path(&path).1);
+                    let _ = s.cmd_tx.send(Cmd::Load(path));
+                });
+                refresh_status();
+            }
+            return;
+        }
         IDM_EXIT => {
             // SAFETY: `hwnd` is our main window, destroyed once from its own thread.
             unsafe {
@@ -1277,6 +1357,54 @@ fn on_command(hwnd: HWND, id: u16, code: u16) {
         let _ = s.cmd_tx.send(Cmd::Act(path, action));
     });
     refresh_status();
+}
+
+fn on_spec(msg: SpecMsg) {
+    let Some((hwnd, tx, font)) = with_state(|s| {
+        s.tasks_status.clear();
+        (s.main, s.cmd_tx.clone(), s.font)
+    }) else {
+        return;
+    };
+    refresh_status();
+    match msg.0 {
+        Ok(spec) => {
+            let save: dialog::SaveSender = Box::new(move |spec| {
+                let _ = tx.send(Cmd::Save(spec));
+            });
+            dialog::open(hwnd, spec, save, font);
+        }
+        Err(e) => {
+            let hint = if e.to_lowercase().contains("access") {
+                "\n\nTry running as administrator."
+            } else {
+                ""
+            };
+            let text = wide(&format!("Could not open the task:\n{e}{hint}"));
+            // SAFETY: `text` is a NUL-terminated UTF-16 buffer that outlives this modal call.
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    PCWSTR(text.as_ptr()),
+                    w!("Task Scheduler"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }
+}
+
+fn on_saved(msg: SavedMsg) {
+    dialog::on_saved(&msg.0);
+    if let Ok(path) = &msg.0 {
+        with_state(|s| {
+            s.tasks_status = format!("Saved {path}");
+            // Force a full reload so a new task (or folder) shows up right away.
+            s.reload_pending = false;
+        });
+        refresh_status();
+        reload();
+    }
 }
 
 fn reload() {
@@ -1366,10 +1494,15 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
             }
         }
         (ID_TASKS, NM_DBLCLK) => {
-            // Double-click shows that task's history and moves focus there.
-            if let Some(lv) = with_state(|s| s.hist_lv) {
-                // SAFETY: plain handle argument; a stale handle only fails.
-                let _ = unsafe { SetFocus(Some(lv)) };
+            // Double-click opens Properties, like taskschd.msc.
+            // SAFETY: `hwnd` is our main window; WM_COMMAND carries only integers.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(IDM_PROPERTIES as usize)),
+                    Some(LPARAM(0)),
+                );
             }
         }
         (ID_TREE, TVN_SELCHANGEDW) => {

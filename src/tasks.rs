@@ -32,7 +32,7 @@ pub struct TaskList {
     pub total_time: Duration,
 }
 
-fn variant_i32(v: i32) -> VARIANT {
+pub fn variant_i32(v: i32) -> VARIANT {
     let mut var = VARIANT::default();
     // SAFETY: a default VARIANT is VT_EMPTY, so the tagged struct is the
     // active union member; we set the tag and the matching `lVal` together,
