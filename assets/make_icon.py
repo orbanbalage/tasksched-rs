@@ -1,55 +1,101 @@
 # Generates assets/tasksched.ico (and a 256 px PNG) from scratch with Pillow.
-# Original artwork: a calendar page with a Rust-orange "RS" header and a clock.
+# Original artwork: a wall clock with a silver bezel, a Rust-orange quarter
+# (the scheduled span) and an "RS" mark. Nothing is copied from Windows icons.
 # Usage: python3 assets/make_icon.py assets/tasksched
 # Needs the Inter ExtraBold font; set FONT below if it lives elsewhere.
+import math
 import sys
-from PIL import Image, ImageDraw, ImageFont
-FONT="/usr/share/fonts/opentype/inter/Inter-ExtraBold.otf"
-ORANGE=(206,66,43,255); ORANGE_D=(150,45,28,255)
-INK=(38,42,48,255); PAPER=(255,255,255,255); EDGE=(120,126,134,255); GRID=(200,205,212,255)
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+FONT = "/usr/share/fonts/opentype/inter/Inter-ExtraBold.otf"
+S = 1024  # supersampled canvas
+INK = (34, 48, 62, 255)
+RUST = (206, 66, 43)
+
+
+def disc(r, cx=S / 2, cy=S / 2):
+    m = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(m).ellipse([cx - r, cy - r, cx + r, cy + r], fill=255)
+    return m
+
+
+def gradient(c1, c2, angle_deg):
+    """Linear gradient across the canvas, c1 at the start of the direction."""
+    a = math.radians(angle_deg)
+    dx, dy = math.cos(a), math.sin(a)
+    g = Image.linear_gradient("L").resize((S, S))  # top black -> bottom white
+    g = g.rotate(-math.degrees(math.atan2(dx, dy)), resample=Image.BICUBIC, expand=False, fillcolor=128)
+    return Image.composite(Image.new("RGBA", (S, S), c2), Image.new("RGBA", (S, S), c1), g)
+
+
 def render(size):
-    S=1024; k=S
-    im=Image.new("RGBA",(S,S),(0,0,0,0)); d=ImageDraw.Draw(im)
-    small=size<=24
-    sw=max(int(S*(0.05 if small else 0.025)),1)
-    L,T,Rr,B=0.03*k,0.12*k,0.80*k,0.90*k; rad=0.09*k; HB=0.40*k
-    d.rounded_rectangle([L,T,Rr,B],radius=rad,fill=PAPER)
-    # header: rounded top, square bottom
-    d.rounded_rectangle([L,T,Rr,HB],radius=rad,fill=ORANGE)
-    d.rectangle([L,HB-rad,Rr,HB],fill=ORANGE)
-    d.line([L,HB,Rr,HB],fill=ORANGE_D,width=sw)
-    # outline over everything
-    d.rounded_rectangle([L,T,Rr,B],radius=rad,outline=EDGE,width=sw)
-    d.rounded_rectangle([L,T,Rr,HB+sw/2],radius=rad,outline=ORANGE_D,width=sw)
-    d.rectangle([L+sw,HB-rad,Rr-sw,HB-sw/2],fill=ORANGE)
-    d.rectangle([L,HB-rad,L+sw,HB],fill=ORANGE_D); d.rectangle([Rr-sw,HB-rad,Rr,HB],fill=ORANGE_D)
-    for cx in (0.22,0.61):
-        d.rounded_rectangle([(cx-0.035)*k,0.03*k,(cx+0.035)*k,0.19*k],radius=0.035*k,fill=INK)
-    if size>=32:
-        f=ImageFont.truetype(FONT,int(0.22*k))
-        d.text(((L+Rr)/2,0.295*k),"RS",font=f,fill=PAPER,anchor="mm")
-    if size>=40:
-        for y in (0.49,0.61,0.73):
-            for x in (0.12,0.25,0.38):
-                d.rounded_rectangle([x*k,y*k,(x+0.08)*k,(y+0.07)*k],radius=0.015*k,fill=GRID)
-    # clock, with a transparent gap cut around it
-    R=(0.31 if small else 0.28)*k; cx=cy=0.97*k-R
-    gap=Image.new("L",(S,S),0); ImageDraw.Draw(gap).ellipse([cx-R-sw*1.5,cy-R-sw*1.5,cx+R+sw*1.5,cy+R+sw*1.5],fill=255)
-    im.paste((0,0,0,0),mask=gap); d=ImageDraw.Draw(im)
-    d.ellipse([cx-R,cy-R,cx+R,cy+R],fill=INK)
-    r2=R*(0.80 if not small else 0.72)
-    d.ellipse([cx-r2,cy-r2,cx+r2,cy+r2],fill=PAPER)
-    if size>=48:
-        for dx,dy in ((0,-1),(1,0),(0,1),(-1,0)):
-            a=r2*0.78; b=r2*0.95
-            d.line([cx+dx*a,cy+dy*a,cx+dx*b,cy+dy*b],fill=INK,width=int(0.025*k))
-    hw=int(R*(0.18 if small else 0.11))
-    d.line([cx,cy,cx,cy-r2*0.70],fill=INK,width=hw)
-    d.line([cx,cy,cx+r2*0.52,cy],fill=ORANGE,width=hw)
-    d.ellipse([cx-hw*0.8,cy-hw*0.8,cx+hw*0.8,cy+hw*0.8],fill=INK)
-    return im.resize((size,size),Image.LANCZOS)
-sizes=[16,20,24,32,40,48,64,256]
-imgs=[render(s) for s in sizes]
-out=sys.argv[1]
-imgs[-1].save(out+".ico",format="ICO",sizes=[(s,s) for s in sizes],append_images=imgs[:-1])
-imgs[-1].save(out+"-256.png")
+    small = size <= 24
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    R_out = 0.47 * S if size >= 48 else 0.49 * S
+    R_face = R_out * (0.86 if not small else 0.80)
+
+    # soft shadow
+    if size >= 48:
+        sh = disc(R_out, S / 2 + 0.012 * S, S / 2 + 0.022 * S).filter(ImageFilter.GaussianBlur(0.02 * S))
+        im.paste((0, 0, 0, 70), mask=sh)
+
+    # silver bezel: light top-left to dark bottom-right, with a darker inner lip
+    bez = gradient((250, 251, 252, 255), (128, 134, 142, 255), 45)
+    im.paste(bez, mask=disc(R_out))
+    lip = gradient((110, 116, 124, 255), (236, 238, 240, 255), 45)
+    im.paste(lip, mask=disc(R_face + 0.022 * S))
+
+    # face: near-white at the top to a cool pale grey-blue at the bottom
+    face = gradient((255, 255, 255, 255), (214, 223, 231, 255), 90)
+    im.paste(face, mask=disc(R_face))
+
+    # the scheduled quarter, 12 to 3, in Rust orange
+    w = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(w).pieslice([S / 2 - R_face, S / 2 - R_face, S / 2 + R_face, S / 2 + R_face], -90, 0, fill=255)
+    wedge = gradient((240, 120, 70, 255), (206, 66, 43, 255), 45)
+    im.paste(Image.blend(im, wedge, 0.80 if not small else 0.92), mask=w)
+
+    c = S / 2
+    # glass highlight over the top of the face
+    if size >= 32:
+        hl = Image.new("L", (S, S), 0)
+        ImageDraw.Draw(hl).ellipse([c - R_face * 0.9, c - R_face * 0.98, c + R_face * 0.9, c + R_face * 0.15], fill=60)
+        hl = ImageChops.multiply(hl, disc(R_face)).filter(ImageFilter.GaussianBlur(0.01 * S))
+        im.paste((255, 255, 255, 255), mask=ImageChops.multiply(hl, im.getchannel("A")))
+
+    d = ImageDraw.Draw(im)
+    # ticks
+    if size >= 32:
+        n = 12 if size >= 48 else 4
+        for i in range(n):
+            a = math.radians(i * 360 / n - 90)
+            major = i % (n // 4) == 0
+            r1 = R_face * (0.74 if major else 0.80)
+            r2 = R_face * 0.90
+            d.line([c + r1 * math.cos(a), c + r1 * math.sin(a), c + r2 * math.cos(a), c + r2 * math.sin(a)],
+                   fill=INK, width=int(S * (0.022 if major else 0.014)))
+
+    # "RS" on the lower face
+    if size >= 32:
+        f = ImageFont.truetype(FONT, int(R_face * (0.42 if size >= 48 else 0.55)))
+        d.text((c, c + R_face * 0.43), "RS", font=f, fill=RUST + (255,), anchor="mm")
+
+    # hands at 3 o'clock: minute to 12, hour to 3
+    hw = int(S * (0.075 if small else 0.034 if size < 48 else 0.026))
+    d.line([c, c, c, c - R_face * (0.82 if not small else 0.70)], fill=INK, width=hw)
+    d.line([c, c, c + R_face * (0.58 if not small else 0.55), c], fill=INK, width=int(hw * 1.15))
+    cap = hw * 0.9
+    d.ellipse([c - cap, c - cap, c + cap, c + cap], fill=INK)
+
+    # thin dark outline so the bezel holds up on light backgrounds
+    d.ellipse([c - R_out, c - R_out, c + R_out, c + R_out], outline=(96, 102, 110, 255),
+              width=max(int(S * (0.03 if small else 0.008)), 1))
+    return im.resize((size, size), Image.LANCZOS)
+
+
+sizes = [16, 20, 24, 32, 40, 48, 64, 256]
+imgs = [render(s) for s in sizes]
+out = sys.argv[1]
+imgs[-1].save(out + ".ico", format="ICO", sizes=[(s, s) for s in sizes], append_images=imgs[:-1])
+imgs[-1].save(out + "-256.png")
