@@ -8,3 +8,4 @@ pub mod history;
 pub mod tasks;
 pub mod ui;
 pub mod util;
+pub mod xml;

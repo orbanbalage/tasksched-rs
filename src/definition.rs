@@ -111,6 +111,9 @@ impl ActionSpec {
 pub struct TaskSpec {
     /// Full path of the task being edited, `None` when creating.
     pub path: Option<String>,
+    /// For an imported task: its full XML, which saving starts from so that
+    /// everything the dialog doesn't show is kept.
+    pub import_xml: Option<String>,
     pub folder: String,
     pub name: String,
     pub description: String,
@@ -330,6 +333,7 @@ fn current_user(svc: &ITaskService) -> String {
 pub fn new_spec(svc: &ITaskService, folder: &str) -> TaskSpec {
     TaskSpec {
         path: None,
+        import_xml: None,
         folder: folder.to_string(),
         name: String::new(),
         description: String::new(),
@@ -365,6 +369,41 @@ fn get_definition(svc: &ITaskService, path: &str) -> Result<ITaskDefinition> {
 pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
     let def = get_definition(svc, path)?;
     let (folder, name) = split_path(path);
+    spec_from_definition(&def, Some(path), folder, name)
+}
+
+/// Builds a task from an exported XML file, the way taskschd.msc's
+/// "Import Task..." does: the result opens in the Create Task dialog, where
+/// the user picks the name (and gives the password, if the task needs one)
+/// before anything is registered.
+pub fn import(svc: &ITaskService, folder: &str, name: &str, xml: &str) -> Result<TaskSpec> {
+    // SAFETY: COM calls on a connected ITaskService and the new definition it
+    // returned, on this worker thread only; BSTR arguments are owned
+    // temporaries and every out-param is a local that outlives its call.
+    unsafe {
+        let def = svc.NewTask(0)?;
+        def.SetXmlText(&BSTR::from(xml))?;
+        // A task with no account at all would be registered under whoever
+        // saves it; say so up front, as taskschd.msc does.
+        let pr = def.Principal()?;
+        if get_bstr(|p| pr.UserId(p)).is_empty() && get_bstr(|p| pr.GroupId(p)).is_empty() {
+            pr.SetUserId(&BSTR::from(current_user(svc)))?;
+            pr.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+        }
+        let mut text = BSTR::new();
+        def.XmlText(&raw mut text)?;
+        let mut spec = spec_from_definition(&def, None, folder, name)?;
+        spec.import_xml = Some(text.display().to_string());
+        Ok(spec)
+    }
+}
+
+fn spec_from_definition(
+    def: &ITaskDefinition,
+    path: Option<&str>,
+    folder: &str,
+    name: &str,
+) -> Result<TaskSpec> {
     // SAFETY: COM getters on a live ITaskDefinition; every out-param is a local that outlives its call, and cast() checks each interface.
     unsafe {
         let reg = def.RegistrationInfo()?;
@@ -422,7 +461,8 @@ pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
 
         let limit = parse_hours(&get_bstr(|p| st.ExecutionTimeLimit(p)));
         Ok(TaskSpec {
-            path: Some(path.to_string()),
+            path: path.map(str::to_string),
+            import_xml: None,
             folder: folder.to_string(),
             name: name.to_string(),
             description: get_bstr(|p| reg.Description(p)),
@@ -450,14 +490,19 @@ pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
 pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
     // SAFETY: COM calls on a connected ITaskService and the definition it returned, on this worker thread only; BSTR/VARIANT arguments are owned locals that outlive each call.
     unsafe {
-        let def = match &spec.path {
-            Some(p) => get_definition(svc, p)?,
-            None => svc.NewTask(0)?,
+        let def = match (&spec.path, &spec.import_xml) {
+            (Some(p), _) => get_definition(svc, p)?,
+            (None, Some(xml)) => {
+                let def = svc.NewTask(0)?;
+                def.SetXmlText(&BSTR::from(xml.as_str()))?;
+                def
+            }
+            (None, None) => svc.NewTask(0)?,
         };
         let reg = def.RegistrationInfo()?;
         reg.SetDescription(&BSTR::from(spec.description.as_str()))?;
         let pr = def.Principal()?;
-        if spec.path.is_none() {
+        if spec.path.is_none() && spec.import_xml.is_none() {
             reg.SetAuthor(&BSTR::from(spec.user.as_str()))?;
             pr.SetUserId(&BSTR::from(spec.user.as_str()))?;
             pr.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
@@ -568,7 +613,10 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
         // Register under the principal's own account and logon type.
         let mut logon = TASK_LOGON_TYPE::default();
         let _ = pr.LogonType(&raw mut logon);
-        let user = get_bstr(|p| pr.UserId(p));
+        let mut user = get_bstr(|p| pr.UserId(p));
+        if user.is_empty() && logon == TASK_LOGON_GROUP {
+            user = get_bstr(|p| pr.GroupId(p));
+        }
         let user_v = BstrVariant::new(&user);
         let pass_v = BstrVariant::new(if spec.needs_password {
             &spec.password

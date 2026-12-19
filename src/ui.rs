@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
@@ -19,6 +20,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,6 +37,7 @@ use crate::dialog;
 use crate::history::{self, HistEvent};
 use crate::tasks::{self, Action, TaskList, TaskRow};
 use crate::util::wide;
+use crate::xml;
 
 /// "Worker results are waiting in `INBOX`". Carries no data: any process on
 /// the desktop can post WM_APP messages to our window, so `lparam` must never
@@ -54,6 +60,8 @@ const IDM_REFRESH: u16 = 206;
 const IDM_EXIT: u16 = 207;
 const IDM_CREATE: u16 = 208;
 const IDM_PROPERTIES: u16 = 209;
+const IDM_IMPORT: u16 = 210;
+const IDM_EXPORT: u16 = 211;
 
 const TIMER_REFRESH: usize = 1;
 const REFRESH_EVERY_MS: u32 = 5000;
@@ -70,9 +78,19 @@ enum Cmd {
     /// Read a task's definition for the Properties dialog.
     Load(String),
     Save(Box<TaskSpec>),
+    /// Read an exported XML file into a new task for this folder.
+    Import(String, PathBuf),
+    /// Write this task's XML to the file.
+    Export(String, PathBuf),
 }
 
-struct SpecMsg(Result<TaskSpec, String>);
+struct SpecMsg {
+    spec: Result<TaskSpec, String>,
+    /// What failed, for the error box: "open" or "import".
+    verb: &'static str,
+}
+/// (task path, file) on success.
+struct ExportedMsg(Result<(String, PathBuf), String>);
 struct SavedMsg(Result<String, String>);
 
 struct TasksMsg(Result<TaskList, String>);
@@ -102,6 +120,7 @@ enum UiMsg {
     Hist(HistMsg),
     Spec(SpecMsg),
     Saved(SavedMsg),
+    Exported(ExportedMsg),
 }
 
 /// Worker results in arrival order. Workers push, then post `WM_APP_INBOX`;
@@ -191,6 +210,7 @@ fn drain_inbox() {
             Some(UiMsg::Hist(m)) => on_hist(m),
             Some(UiMsg::Spec(m)) => on_spec(m),
             Some(UiMsg::Saved(m)) => on_saved(m),
+            Some(UiMsg::Exported(m)) => on_exported(m),
         }
     }
 }
@@ -493,6 +513,8 @@ fn action_menu() -> HMENU {
             w!("&Create Task…\tCtrl+N"),
         );
         let _ = AppendMenuW(m, MF_STRING, IDM_PROPERTIES as usize, w!("&Properties…"));
+        let _ = AppendMenuW(m, MF_STRING, IDM_IMPORT as usize, w!("&Import Task…"));
+        let _ = AppendMenuW(m, MF_STRING, IDM_EXPORT as usize, w!("E&xport…"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m, MF_STRING, IDM_RUN as usize, w!("&Run\tEnter"));
         let _ = AppendMenuW(m, MF_STRING, IDM_END as usize, w!("&End"));
@@ -553,14 +575,46 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
                     Some(s) => Ok(definition::new_spec(s, &folder)),
                     None => Err("Could not connect to the Task Scheduler service".to_string()),
                 };
-                post(hwnd, UiMsg::Spec(SpecMsg(r)));
+                post(
+                    hwnd,
+                    UiMsg::Spec(SpecMsg {
+                        spec: r,
+                        verb: "open",
+                    }),
+                );
+            }
+            Cmd::Import(folder, file) => {
+                let r = match &svc {
+                    Some(s) => xml::import(s, &folder, &file),
+                    None => Err("Could not connect to the Task Scheduler service".to_string()),
+                };
+                post(
+                    hwnd,
+                    UiMsg::Spec(SpecMsg {
+                        spec: r,
+                        verb: "import",
+                    }),
+                );
+            }
+            Cmd::Export(path, file) => {
+                let r = match &svc {
+                    Some(s) => xml::export(s, &path, &file).map(|()| (path, file)),
+                    None => Err("Could not connect to the Task Scheduler service".to_string()),
+                };
+                post(hwnd, UiMsg::Exported(ExportedMsg(r)));
             }
             Cmd::Load(path) => {
                 let r = match &svc {
                     Some(s) => definition::load(s, &path).map_err(|e| e.message().to_string()),
                     None => Err("Could not connect to the Task Scheduler service".to_string()),
                 };
-                post(hwnd, UiMsg::Spec(SpecMsg(r)));
+                post(
+                    hwnd,
+                    UiMsg::Spec(SpecMsg {
+                        spec: r,
+                        verb: "open",
+                    }),
+                );
             }
             Cmd::Save(spec) => {
                 let r = match &svc {
@@ -1325,6 +1379,28 @@ fn on_command(hwnd: HWND, id: u16, code: u16) {
             }
             return;
         }
+        IDM_IMPORT => {
+            if let Some(file) = pick_xml(hwnd, None) {
+                with_state(|s| {
+                    s.tasks_status = "Importing…".into();
+                    let _ = s.cmd_tx.send(Cmd::Import(s.folder.clone(), file));
+                });
+                refresh_status();
+            }
+            return;
+        }
+        IDM_EXPORT => {
+            if let Some(path) = selected_path()
+                && let Some(file) = pick_xml(hwnd, Some(tasks::split_path(&path).1))
+            {
+                with_state(|s| {
+                    s.tasks_status = format!("Exporting {}…", tasks::split_path(&path).1);
+                    let _ = s.cmd_tx.send(Cmd::Export(path, file));
+                });
+                refresh_status();
+            }
+            return;
+        }
         IDM_EXIT => {
             // SAFETY: `hwnd` is our main window, destroyed once from its own thread.
             unsafe {
@@ -1367,7 +1443,7 @@ fn on_spec(msg: SpecMsg) {
         return;
     };
     refresh_status();
-    match msg.0 {
+    match msg.spec {
         Ok(spec) => {
             let save: dialog::SaveSender = Box::new(move |spec| {
                 let _ = tx.send(Cmd::Save(spec));
@@ -1380,7 +1456,7 @@ fn on_spec(msg: SpecMsg) {
             } else {
                 ""
             };
-            let text = wide(&format!("Could not open the task:\n{e}{hint}"));
+            let text = wide(&format!("Could not {} the task:\n{e}{hint}", msg.verb));
             // SAFETY: `text` is a NUL-terminated UTF-16 buffer that outlives this modal call.
             unsafe {
                 MessageBoxW(
@@ -1405,6 +1481,89 @@ fn on_saved(msg: SavedMsg) {
         refresh_status();
         reload();
     }
+}
+
+fn on_exported(msg: ExportedMsg) {
+    match msg.0 {
+        Ok((path, file)) => {
+            with_state(|s| {
+                s.tasks_status = format!(
+                    "Exported {} to {}",
+                    tasks::split_path(&path).1,
+                    file.display()
+                );
+            });
+            refresh_status();
+        }
+        Err(e) => {
+            let Some(hwnd) = with_state(|s| {
+                s.tasks_status.clear();
+                s.main
+            }) else {
+                return;
+            };
+            refresh_status();
+            let text = wide(&format!("Could not export the task:\n{e}"));
+            // SAFETY: `text` is a NUL-terminated UTF-16 buffer that outlives this modal call.
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    PCWSTR(text.as_ptr()),
+                    w!("Task Scheduler"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    }
+}
+
+/// The standard Open dialog for a task XML file, or with `save_as` (the
+/// suggested file name, without `.xml`) the Save As dialog.
+fn pick_xml(hwnd: HWND, save_as: Option<&str>) -> Option<PathBuf> {
+    let mut file = [0u16; 1024];
+    if let Some(name) = save_as {
+        // Leave room for ".xml" and the terminating NUL.
+        let units: Vec<u16> = name.encode_utf16().take(file.len() - 8).collect();
+        file[..units.len()].copy_from_slice(&units);
+    }
+    let filter = wide("XML files (*.xml)\0*.xml\0All files (*.*)\0*.*\0");
+    let ext = wide("xml");
+    let title = wide(if save_as.is_some() {
+        "Export Task"
+    } else {
+        "Import Task"
+    });
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_PATHMUSTEXIST
+            | if save_as.is_some() {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        ..Default::default()
+    };
+    // SAFETY: `ofn` points at `file`, `filter`, `ext` and `title`, locals that
+    // outlive this modal call; `filter` ends in a double NUL and nMaxFile is
+    // `file`'s length, so the dialog can't write past it.
+    let ok = unsafe {
+        if save_as.is_some() {
+            GetSaveFileNameW(&raw mut ofn)
+        } else {
+            GetOpenFileNameW(&raw mut ofn)
+        }
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..n])))
 }
 
 fn reload() {
