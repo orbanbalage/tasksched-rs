@@ -10,8 +10,9 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SetBkColor,
+    COLOR_WINDOW, FillRect, GetDC, GetSysColor, GetSysColorBrush, GetTextMetricsW, HBRUSH, HDC,
+    HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC,
+    SelectObject, SetBkColor, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -112,6 +113,27 @@ fn set_text(h: HWND, s: &str) {
     // SAFETY: `w` is a NUL-terminated UTF-16 buffer that outlives the call.
     unsafe {
         let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+    }
+}
+
+/// Shows a multi-line edit's vertical scroll bar only while its text is
+/// taller than the box, instead of a greyed-out bar on an empty box.
+fn fit_scrollbar(edit: HWND) {
+    // SAFETY: plain messages and GDI calls on our own edit; `tm` and `rc`
+    // are locals, and the DC is released before returning.
+    unsafe {
+        let lines = SendMessageW(edit, EM_GETLINECOUNT, None, None).0.max(1) as i32;
+        let mut rc = RECT::default();
+        SendMessageW(edit, EM_GETRECT, None, Some(LPARAM((&raw mut rc) as isize)));
+        let font = HFONT(SendMessageW(edit, WM_GETFONT, None, None).0 as _);
+        let dc = GetDC(Some(edit));
+        let old = SelectObject(dc, font.into());
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &raw mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(Some(edit), dc);
+        let fits = tm.tmHeight <= 0 || lines * tm.tmHeight <= rc.bottom - rc.top;
+        let _ = ShowScrollBar(edit, SB_VERT, !fits);
     }
 }
 
@@ -486,6 +508,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
             "",
+            // The scroll bar comes and goes with the text: `fit_scrollbar`.
             WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32,
             x0 + 100,
             y0 + 68,
@@ -673,6 +696,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             description,
             &spec.description.replace("\r\n", "\n").replace('\n', "\r\n"),
         );
+        fit_scrollbar(description);
         let _ = EnableWindow(password, spec.needs_password);
         set_checked(enabled, spec.enabled);
         set_checked(highest, spec.highest);
@@ -1176,6 +1200,15 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_ACT_BROWSE => browse(),
                     ID_LIMIT => {
                         with_dlg(|d| EnableWindow(d.limit_hours, checked(d.limit)));
+                    }
+                    // The Description box (the only multi-line edit). Not
+                    // through `with_dlg`: code that holds it sets edit text.
+                    _ if code == EN_CHANGE => {
+                        let edit = HWND(lparam.0 as _);
+                        let style = GetWindowLongW(edit, GWL_STYLE) as u32;
+                        if style & ES_MULTILINE as u32 != 0 {
+                            fit_scrollbar(edit);
+                        }
                     }
                     _ => {}
                 }
