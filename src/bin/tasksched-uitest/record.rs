@@ -136,9 +136,25 @@ impl Rec {
     pub fn stale(&mut self, name: &str, top: HWND, mask: &[RECT]) {
         win::park_mouse(top);
         let r = win::frame_of(top);
+        let Some(first) = win::capture(r) else {
+            return;
+        };
+        // The lists refresh themselves every few seconds. What changes on
+        // its own, without a repaint, is live content, not leftover paint.
+        win::sleep(500);
         let Some(before) = win::capture(r) else {
             return;
         };
+        let to_screen = |b: RECT| RECT {
+            left: r.left + b.left,
+            top: r.top + b.top,
+            right: r.left + b.right,
+            bottom: r.top + b.bottom,
+        };
+        let mut mask: Vec<RECT> = mask.to_vec();
+        if let Some((_, live)) = diff_masked(&first, &before, &mask) {
+            mask.push(to_screen(live));
+        }
         // SAFETY: RedrawWindow on another process's window only invalidates
         // it; no pointers are passed.
         unsafe {
@@ -157,8 +173,15 @@ impl Rec {
             bottom: win::client_screen(top).top,
             ..r
         };
-        let mask: Vec<RECT> = mask.iter().copied().chain([caption]).collect();
+        mask.push(caption);
         if let Some((n, bx)) = diff_masked(&before, &after, &mask) {
+            // Changed again on its own right after the repaint: live content.
+            win::sleep(500);
+            if let Some(later) = win::capture(r)
+                && diff_masked(&after, &later, &mask).is_some()
+            {
+                return;
+            }
             let file_a = self.save(&format!("{name}-before-repaint"), &before);
             let _ = self.save(&format!("{name}-after-repaint"), &after);
             self.finding(
@@ -259,8 +282,10 @@ pub fn diff_masked(a: &Shot, b: &Shot, mask: &[RECT]) -> Option<(usize, RECT)> {
         right: i32::MIN,
         bottom: i32::MIN,
     };
-    for y in 0..a.h {
-        for x in 0..a.w {
+    // The outermost pixel row and column are the window border, which DWM
+    // blends with whatever is behind the window: skip them.
+    for y in 1..a.h.saturating_sub(1) {
+        for x in 1..a.w.saturating_sub(1) {
             let p = (y * a.w + x) * 4;
             if a.bgra[p..p + 3] != b.bgra[p..p + 3] && !masked(x, y) {
                 n += 1;

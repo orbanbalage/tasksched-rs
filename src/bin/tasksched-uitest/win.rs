@@ -404,7 +404,8 @@ pub fn key(vk: VIRTUAL_KEY) {
 
 /// Types `s` as Unicode characters.
 pub fn type_text(s: &str) {
-    for c in s.encode_utf16() {
+    // "\r\n" would be two Enter presses (an empty line between).
+    for c in s.encode_utf16().filter(|&c| c != u16::from(b'\r')) {
         let mk = |up: bool| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {

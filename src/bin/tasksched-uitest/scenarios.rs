@@ -543,7 +543,10 @@ fn resizing(cx: &mut Ctx) -> Res {
         );
     }
     win::sleep(600);
-    cx.check_main("main-restored", false);
+    // Kept always: this is where panes have kept old paint before.
+    cx.check_main("main-restored", true);
+    let mask = cx.status_mask();
+    cx.rec.stale("main-restored", cx.main, &mask);
     Ok(())
 }
 
@@ -991,22 +994,42 @@ fn exercise_triggers(cx: &mut Ctx, d: &Dlg) -> Res {
         toggle_all(cx, d, page, &state);
     }
 
-    // Date picker calendar.
+    // Date picker calendar, on "One time" (the first type): the last type
+    // tried above may have no date fields.
+    win::click(kind);
+    win::key(VK_ESCAPE);
+    win::key(VK_HOME);
+    win::sleep(200);
     let pickers = of_class(page, "SysDateTimePick32");
     for (pi, p) in pickers.iter().enumerate() {
         // SAFETY: plain query.
         if !unsafe { IsWindowVisible(*p) }.as_bool() {
             continue;
         }
+        // A time picker (DTS_UPDOWN, part of DTS_TIMEFORMAT) has no calendar.
+        if win::describe(*p).style & 0x1 != 0 {
+            continue;
+        }
         let r = win::rect_of(*p);
         win::click_at(r.right - 8, (r.top + r.bottom) / 2);
         win::sleep(400);
-        if let Some(cal) = cx.wait_window("DropDown", 1) {
+        let cal = cx.wait_window("DropDown", 1).or_else(|| {
+            // Older comctl names the popup after the calendar itself.
+            cx.wait_window("SysMonthCal32", 1)
+        });
+        if let Some(cal) = cal {
             let rr = union(win::frame_of(d.hwnd), win::rect_of(cal));
             cx.rec
                 .snap_rect(&format!("{}-date-picker-{pi}-open", d.name), rr);
             win::key(VK_ESCAPE);
             win::sleep(200);
+        } else {
+            cx.rec.finding(
+                &d.name,
+                "click",
+                &format!("date picker {pi}: clicking its arrow opens no calendar"),
+                None,
+            );
         }
         if !win::alive(d.hwnd) {
             return Err("Esc in the calendar closed the whole dialog".into());
