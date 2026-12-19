@@ -418,7 +418,11 @@ pub fn run(start: Instant) {
         let mut msg = MSG::default();
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
             if let Some(d) = dialog::current() {
-                // Tab, Enter and Esc inside the Create/Properties dialog.
+                // One Esc closes the dialog from any tab or control.
+                if dialog::handle_escape(&msg) {
+                    continue;
+                }
+                // Tab and Enter inside the Create/Properties dialog.
                 if IsDialogMessageW(d, &raw const msg).as_bool() {
                     continue;
                 }

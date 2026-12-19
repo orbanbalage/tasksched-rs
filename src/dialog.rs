@@ -20,7 +20,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -1076,6 +1076,28 @@ pub fn on_saved(result: &Result<String, String>) {
     }
 }
 
+/// Esc pressed anywhere in the dialog: close it, unless a drop-down list is
+/// open (then Esc just closes the list). Returns whether it was handled.
+pub fn handle_escape(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_ESCAPE.0) {
+        return false;
+    }
+    let Some(dlg) = current() else { return false };
+    // SAFETY: plain handle queries; stale handles only make them fail.
+    let inside = unsafe { msg.hwnd == dlg || IsChild(dlg, msg.hwnd).as_bool() };
+    if !inside {
+        return false; // e.g. a date picker's calendar popup
+    }
+    let kind = with_dlg(|d| d.trig_kind).unwrap_or_default();
+    // SAFETY: CB_GETDROPPEDSTATE carries no pointers.
+    let dropped = unsafe { SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0 };
+    if dropped {
+        return false;
+    }
+    close();
+    true
+}
+
 fn close() {
     if let Some((hwnd, owner)) = with_dlg(|d| (d.hwnd, d.owner)) {
         // SAFETY: both handles are ours; the dialog is destroyed once, from its own thread.
@@ -1104,6 +1126,12 @@ unsafe extern "system" fn pageproc(
                 Err(_) => LRESULT(0),
             }
         },
+        // A multi-line edit posts WM_CLOSE to its parent on Esc. Left to
+        // DefWindowProc that would destroy the panel, so close the dialog.
+        WM_CLOSE => {
+            close();
+            LRESULT(0)
+        }
         // Paint the whole panel ourselves, so nothing from another page or
         // the tab control underneath can show through.
         // SAFETY: `wparam` is the panel's HDC, valid during this message;
