@@ -402,6 +402,10 @@ pub fn run(start: Instant) {
         });
         layout(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        // The window may have been activated before its panes existed.
+        if GetForegroundWindow() == hwnd {
+            focus_pane(hwnd);
+        }
         let _ = UpdateWindow(hwnd);
         let first_window = start.elapsed();
         with_state(|s| s.tasks_status = format!("Window in {}. Loading tasks…", ms(first_window)));
