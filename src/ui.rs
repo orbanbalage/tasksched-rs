@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_CONTROL, VK_DELETE, VK_F5, VK_RETURN,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_F5, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
@@ -1528,6 +1528,26 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     LRESULT(0)
 }
 
+/// The pane that had the focus when the main window was last deactivated.
+static LAST_FOCUS: AtomicIsize = AtomicIsize::new(0);
+
+/// Gives the focus back to the pane that last had it, or the folder tree.
+fn focus_pane(hwnd: HWND) {
+    let last = HWND(LAST_FOCUS.load(Ordering::Relaxed) as *mut _);
+    // SAFETY: plain window queries and SetFocus on our own child windows.
+    unsafe {
+        let target = if IsChild(hwnd, last).as_bool() && IsWindowVisible(last).as_bool() {
+            last
+        } else {
+            // Not through `with_state`: this runs inside other handlers.
+            GetDlgItem(Some(hwnd), ID_TREE as i32).unwrap_or_default()
+        };
+        if !target.is_invalid() {
+            let _ = SetFocus(Some(target));
+        }
+    }
+}
+
 /// Main window procedure.
 ///
 /// # Safety
@@ -1560,6 +1580,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_INBOX => {
             drain_inbox();
+            LRESULT(0)
+        }
+        // Keep the keyboard focus on a pane, never on the main window
+        // itself: with the focus there, Alt+F / Alt+A don't open the menus
+        // and arrow keys do nothing (at start and after a dialog closes).
+        // A minimized window keeps Windows' own handling.
+        WM_ACTIVATE if wparam.0 >> 16 == 0 => {
+            // SAFETY: plain focus queries and calls on our own windows.
+            unsafe {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    let f = GetFocus();
+                    if IsChild(hwnd, f).as_bool() {
+                        LAST_FOCUS.store(f.0 as isize, Ordering::Relaxed);
+                    }
+                } else {
+                    focus_pane(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            focus_pane(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
