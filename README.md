@@ -56,6 +56,21 @@ Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
 
+## UI test (slow, opt-in)
+
+`cargo uitest` starts the real app and clicks through everything a user can click: every menu, every folder in the tree, both lists and their column headers, the History filter, the right-click menu, Run/End/Enable/Disable/Delete, and the Create Task and Properties dialogs (every tab, button, check box, trigger type, the date picker and Browse). Each screen gets automatic checks for cut-off text, overlapping controls, controls sticking out of their parent, scroll bars with nothing to scroll, label backgrounds that don't match, and leftover paint (after a repaint, a resize, or switching tabs). It also notices hangs, crashes and the keyboard focus getting lost or stuck.
+
+- It is never built by `cargo build`, `cargo test` or `cargo run` (it needs the `uitest` feature).
+- It only changes its own throwaway tasks in a `\TaskschedUITest` folder and deletes them at the end.
+- It sends real mouse and keyboard input, so don't touch the PC while it runs. A full run takes about 4 minutes.
+- Screenshots and `report.md` go to `target\uitest\<date-time>\`. The exit code is non-zero if anything was found.
+
+```
+cargo uitest                  # everything
+cargo uitest --quick          # only the first few folders of the tree (about 2 minutes)
+cargo uitest --only=create    # just the steps whose name contains "create"
+```
+
 ## Unsafe code policy
 
 Nearly all `unsafe` here is Win32/COM FFI. Clippy enforces the rules (see `[lints]` in `Cargo.toml` and `clippy.toml`):
