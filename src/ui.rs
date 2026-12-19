@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, UpdateWindow,
+    COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RedrawWindow, UpdateWindow,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -752,6 +753,15 @@ fn layout(hwnd: HWND) {
         let _ = MoveWindow(filter, x + gap + lw, fy, (w - lw).max(0), fh, true);
         let hy = fy + fh + gap;
         let _ = MoveWindow(hist_lv, x + gap, hy, w, (h - hy).max(0), true);
+        // Moving a pane keeps the bits Windows thinks are still valid; after
+        // maximize/restore some of those were old paint (seen by cargo
+        // uitest). Repaint every pane in full.
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
     }
 }
 
