@@ -17,6 +17,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::BOOL;
 
 pub fn sleep(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
@@ -47,7 +48,6 @@ pub struct Win {
     pub rect: RECT,
     pub style: u32,
     pub visible: bool,
-    pub enabled: bool,
 }
 
 pub fn class_of(h: HWND) -> String {
@@ -112,7 +112,6 @@ pub fn describe(h: HWND) -> Win {
             rect: rect_of(h),
             style: GetWindowLongW(h, GWL_STYLE) as u32,
             visible: IsWindowVisible(h).as_bool(),
-            enabled: IsWindowEnabled(h).as_bool(),
         }
     }
 }
@@ -297,15 +296,6 @@ impl Drop for Remote {
     }
 }
 
-/// Asks a control for a RECT through target memory: `init` is what the
-/// message expects in the RECT on entry (an item handle, a flag).
-pub fn remote_rect(h: HWND, msg: u32, w: usize, init: RECT) -> Option<RECT> {
-    let r = Remote::new(pid_of(h), size_of::<RECT>())?;
-    r.write(0, &init);
-    let ok = send(h, msg, w, r.addr(0))?;
-    (ok != 0).then(|| r.read::<RECT>(0))
-}
-
 fn send_inputs(inputs: &[INPUT]) {
     // SAFETY: `inputs` is a live slice and cbSize is the size of one INPUT.
     unsafe {
@@ -410,7 +400,12 @@ pub fn type_text(s: &str) {
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wScan: c,
-                    dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    dwFlags: KEYEVENTF_UNICODE
+                        | if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
                     ..Default::default()
                 },
             },
@@ -516,7 +511,14 @@ pub fn capture(r: RECT) -> Option<Shot> {
             ..Default::default()
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(Some(mem), &raw const bmi, DIB_RGB_COLORS, &raw mut bits, None, 0);
+        let dib = CreateDIBSection(
+            Some(mem),
+            &raw const bmi,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        );
         let out = match dib {
             Ok(dib) if !bits.is_null() => {
                 let old = SelectObject(mem, dib.into());
@@ -539,4 +541,25 @@ pub fn capture(r: RECT) -> Option<Shot> {
         ReleaseDC(None, screen);
         out
     }
+}
+
+/// Moves the mouse onto `top`'s title bar, so no hover highlight or tooltip
+/// lands in a screenshot.
+pub fn park_mouse(top: HWND) {
+    let r = frame_of(top);
+    move_to((r.left + r.right) / 2, r.top + 8);
+}
+
+/// Top-level windows of `pid` with this class.
+pub fn windows_of_class(pid: u32, class: &str) -> Vec<Win> {
+    top_windows(pid)
+        .into_iter()
+        .filter(|w| w.class == class)
+        .collect()
+}
+
+/// True while `h` is a window that exists.
+pub fn alive(h: HWND) -> bool {
+    // SAFETY: plain query; a destroyed handle returns false.
+    unsafe { IsWindow(Some(h)) }.as_bool()
 }

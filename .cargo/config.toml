@@ -1,0 +1,4 @@
+[alias]
+# Slow, opt-in UI test: drives the real app with mouse and keyboard input and
+# writes screenshots and a report to target\uitest\<time>\. See README.
+uitest = "run --release --features uitest --bin tasksched-uitest --"

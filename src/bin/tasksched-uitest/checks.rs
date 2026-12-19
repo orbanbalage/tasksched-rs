@@ -8,6 +8,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::win::{self, Remote, Shot, Win};
 
+// Static control styles (low bits of the style).
+const SS_RIGHT: u32 = 2;
+const SS_LEFTNOWORDWRAP: u32 = 12;
+
 pub struct Finding {
     pub check: &'static str,
     pub detail: String,
@@ -65,7 +69,7 @@ fn is_pushbutton(w: &Win) -> bool {
 }
 
 fn is_text_static(w: &Win) -> bool {
-    w.class.eq_ignore_ascii_case("Static") && (w.style & 0x1F) <= SS_RIGHT.0
+    w.class.eq_ignore_ascii_case("Static") && (w.style & 0x1F) <= SS_RIGHT
 }
 
 /// Windows that are meant to sit on top of (or inside) their siblings.
@@ -104,7 +108,10 @@ impl Measure {
 
     /// Width and height of one line of `s`, without mnemonic ampersands.
     pub fn extent(&self, s: &str) -> (i32, i32) {
-        let t: Vec<u16> = s.replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&")
+        let t: Vec<u16> = s
+            .replace("&&", "\u{1}")
+            .replace('&', "")
+            .replace('\u{1}', "&")
             .encode_utf16()
             .collect();
         let mut sz = SIZE::default();
@@ -176,7 +183,7 @@ pub fn run(top: HWND, shot: Option<&Shot>, m: &Measure) -> Vec<Finding> {
                 i32::MAX
             };
             if tw > avail {
-                let lines = if is_text_static(w) && (w.style & 0x1F) != SS_LEFTNOWORDWRAP.0 {
+                let lines = if is_text_static(w) && (w.style & 0x1F) != SS_LEFTNOWORDWRAP {
                     (ch / th.max(1)).max(1)
                 } else {
                     1
@@ -187,7 +194,11 @@ pub fn run(top: HWND, shot: Option<&Shot>, m: &Measure) -> Vec<Finding> {
                         detail: format!(
                             "{} needs {tw} px but has {avail} px{}",
                             name(w),
-                            if lines > 1 { format!(" x {lines} lines") } else { String::new() }
+                            if lines > 1 {
+                                format!(" x {lines} lines")
+                            } else {
+                                String::new()
+                            }
                         ),
                     });
                 }
@@ -252,7 +263,9 @@ pub fn run(top: HWND, shot: Option<&Shot>, m: &Measure) -> Vec<Finding> {
             }
             let y = (w.rect.top + w.rect.bottom) / 2;
             let outer_x = w.rect.right + px(3);
-            if all.iter().any(|o| o.hwnd != w.hwnd && !layered(o) && inside(&o.rect, outer_x, y))
+            if all
+                .iter()
+                .any(|o| o.hwnd != w.hwnd && !layered(o) && inside(&o.rect, outer_x, y))
                 || !inside(&win::client_screen(w.parent), outer_x, y)
             {
                 continue;
@@ -276,7 +289,8 @@ pub fn run(top: HWND, shot: Option<&Shot>, m: &Measure) -> Vec<Finding> {
 }
 
 fn colour_gap(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
-    (a.0 as i32 - b.0 as i32).abs()
+    (a.0 as i32 - b.0 as i32)
+        .abs()
         .max((a.1 as i32 - b.1 as i32).abs())
         .max((a.2 as i32 - b.2 as i32).abs())
 }
@@ -381,32 +395,4 @@ fn status_findings(sb: &Win, m: &Measure) -> Vec<Finding> {
         });
     }
     out
-}
-
-/// Counts pixels that differ between two captures of the same area, and the
-/// box around them.
-pub fn diff(a: &Shot, b: &Shot) -> Option<(usize, RECT)> {
-    if a.w != b.w || a.h != b.h {
-        return None;
-    }
-    let mut n = 0;
-    let mut bx = RECT {
-        left: i32::MAX,
-        top: i32::MAX,
-        right: i32::MIN,
-        bottom: i32::MIN,
-    };
-    for y in 0..a.h {
-        for x in 0..a.w {
-            let p = (y * a.w + x) * 4;
-            if a.bgra[p..p + 3] != b.bgra[p..p + 3] {
-                n += 1;
-                bx.left = bx.left.min(x as i32);
-                bx.top = bx.top.min(y as i32);
-                bx.right = bx.right.max(x as i32 + 1);
-                bx.bottom = bx.bottom.max(y as i32 + 1);
-            }
-        }
-    }
-    Some((n, bx))
 }

@@ -20,3 +20,4 @@ jobs:
           components: clippy, rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets --features uitest -- -D warnings

@@ -24,7 +24,11 @@ pub fn save(path: &std::path::Path, w: usize, h: usize, bgra: &[u8]) -> std::io:
         let up: Vec<u8> = (0..row.len())
             .map(|i| row[i].wrapping_sub(prev[i]))
             .collect();
-        let cost = |v: &[u8]| v.iter().map(|&b| (b as i8).unsigned_abs() as u64).sum::<u64>();
+        let cost = |v: &[u8]| {
+            v.iter()
+                .map(|&b| (b as i8).unsigned_abs() as u64)
+                .sum::<u64>()
+        };
         let (kind, data) = [(0u8, none), (1, sub), (2, up)]
             .into_iter()
             .min_by_key(|(_, v)| cost(v))
@@ -60,7 +64,11 @@ fn crc32(data: &[u8]) -> u32 {
     for &b in data {
         c ^= b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
     }
     !c
@@ -152,12 +160,21 @@ fn zlib(data: &[u8]) -> Vec<u8> {
             }
         }
         if best >= 3 {
-            let li = LEN_BASE.iter().rposition(|&x| x as usize <= best).unwrap_or(0);
+            let li = LEN_BASE
+                .iter()
+                .rposition(|&x| x as usize <= best)
+                .unwrap_or(0);
             b.lit(257 + li as u32);
             b.put((best - LEN_BASE[li] as usize) as u32, LEN_EXTRA[li] as u32);
-            let di = DIST_BASE.iter().rposition(|&x| x as usize <= dist).unwrap_or(0);
+            let di = DIST_BASE
+                .iter()
+                .rposition(|&x| x as usize <= dist)
+                .unwrap_or(0);
             b.code(di as u32, 5);
-            b.put((dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di] as u32);
+            b.put(
+                (dist - DIST_BASE[di] as usize) as u32,
+                DIST_EXTRA[di] as u32,
+            );
             // Index the skipped positions so later matches can find them.
             for j in i + 1..(i + best).min(data.len().saturating_sub(2)) {
                 head[hash(j)] = j;
