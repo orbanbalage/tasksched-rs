@@ -27,6 +27,8 @@ Requires Windows 10 or 11.
 
 You get `target\release\tasksched.exe` (the window) and `target\release\tasksched-bench.exe` (headless timings).
 
+The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py`, and `build.rs` embeds it with the Windows SDK's `rc.exe`.
+
 ## Measure (please send me the results)
 
 Run these from an **administrator** terminal, so all tasks and the full history are visible. Make sure History is enabled (in taskschd.msc: Action > Enable All Tasks History) and has been on for a while.
