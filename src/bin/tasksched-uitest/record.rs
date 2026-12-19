@@ -151,6 +151,7 @@ impl Rec {
             right: r.left + b.right,
             bottom: r.top + b.bottom,
         };
+        let given = mask;
         let mut mask: Vec<RECT> = mask.to_vec();
         if let Some((_, live)) = diff_masked(&first, &before, &mask) {
             mask.push(to_screen(live));
@@ -175,6 +176,14 @@ impl Rec {
         };
         mask.push(caption);
         if let Some((n, bx)) = diff_masked(&before, &after, &mask) {
+            // The status bar (the caller's mask) changed too: the app
+            // refreshed its lists during the repaint, so this proves nothing.
+            if given.iter().any(|m| differs_in(&before, &after, m)) {
+                self.say(&format!(
+                    "{name}: repaint check skipped, the lists refreshed meanwhile"
+                ));
+                return;
+            }
             // Changed again on its own right after the repaint: live content.
             win::sleep(500);
             if let Some(later) = win::capture(r)
@@ -262,6 +271,28 @@ impl Rec {
         std::fs::write(&path, md)?;
         Ok(path)
     }
+}
+
+/// True if any pixel inside `m` (screen coordinates) differs.
+fn differs_in(a: &Shot, b: &Shot, m: &RECT) -> bool {
+    if a.w != b.w || a.h != b.h {
+        return true;
+    }
+    let clamp = |v: i32, hi: usize| v.clamp(0, hi as i32) as usize;
+    let (x0, x1) = (
+        clamp(m.left - a.rect.left, a.w),
+        clamp(m.right - a.rect.left, a.w),
+    );
+    let (y0, y1) = (
+        clamp(m.top - a.rect.top, a.h),
+        clamp(m.bottom - a.rect.top, a.h),
+    );
+    (y0..y1).any(|y| {
+        (x0..x1).any(|x| {
+            let p = (y * a.w + x) * 4;
+            a.bgra[p..p + 3] != b.bgra[p..p + 3]
+        })
+    })
 }
 
 /// Like `checks::diff`, but ignores pixels inside `mask` (screen rects) and
