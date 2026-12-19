@@ -1112,11 +1112,26 @@ pub fn handle_escape(msg: &MSG) -> bool {
     if !inside {
         return false; // e.g. a date picker's calendar popup
     }
-    let kind = with_dlg(|d| d.trig_kind).unwrap_or_default();
-    // SAFETY: CB_GETDROPPEDSTATE carries no pointers.
-    let dropped = unsafe { SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0 };
-    if dropped {
+    let (kind, date) = with_dlg(|d| (d.trig_kind, d.trig_date)).unwrap_or_default();
+    // An open drop-down list or calendar closes first; the dialog stays.
+    // The date picker keeps the keyboard focus while its calendar is open.
+    // SAFETY: CB_GETDROPPEDSTATE and DTM_GETMONTHCAL carry no pointers.
+    let (list_open, calendar_open) = unsafe {
+        (
+            SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0,
+            SendMessageW(date, DTM_GETMONTHCAL, None, None).0 != 0,
+        )
+    };
+    if list_open {
         return false;
+    }
+    if calendar_open {
+        // Straight to the picker: IsDialogMessage would turn Esc into Cancel.
+        // SAFETY: `msg` is the message GetMessageW just filled in.
+        unsafe {
+            DispatchMessageW(msg);
+        }
+        return true;
     }
     close();
     true
