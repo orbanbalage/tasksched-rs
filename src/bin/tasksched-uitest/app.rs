@@ -190,12 +190,13 @@ pub fn combo_selected(cb: HWND) -> Option<usize> {
 }
 
 pub fn combo_text(cb: HWND, i: usize) -> String {
+    // CB_GETLBTEXT is one of the messages Windows copies across processes
+    // itself, so it takes a buffer here, not one inside the app.
     let len = win::send(cb, CB_GETLBTEXTLEN, i, 0).unwrap_or(0).max(0) as usize;
-    let Some(r) = Remote::new(win::pid_of(cb), (len + 1) * 2 + 8) else {
-        return String::new();
-    };
-    let _ = win::send(cb, CB_GETLBTEXT, i, r.addr(0));
-    r.read_wide(0, len + 1)
+    let mut buf = vec![0u16; len + 1];
+    let _ = win::send(cb, CB_GETLBTEXT, i, buf.as_mut_ptr() as isize);
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(len);
+    String::from_utf16_lossy(&buf[..n])
 }
 
 // ---- Buttons ----

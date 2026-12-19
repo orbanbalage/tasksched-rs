@@ -220,7 +220,16 @@ fn run_all(cx: &mut Ctx) {
         ("delete through the UI", delete_created),
         ("exit", exit_app),
     ];
+    // `--only=<part of a step name>` runs just the matching steps (plus the
+    // start and exit), for working on one of them.
+    let only = std::env::args().find_map(|a| a.strip_prefix("--only=").map(str::to_lowercase));
     for (name, step) in steps {
+        if let Some(o) = &only
+            && !matches!(name, "main window" | "exit")
+            && !name.to_lowercase().contains(o.as_str())
+        {
+            continue;
+        }
         cx.rec.say(&format!("== {name}"));
         if let Err(e) = step(cx) {
             cx.rec.finding(name, "step failed", &e, None);
@@ -320,6 +329,23 @@ impl Ctx {
         win::wait_for(secs(timeout), || (!win::alive(h)).then_some(())).is_some()
     }
 
+    /// With the focus on the main window itself (no pane), Alt+letter
+    /// doesn't open the menus and the arrow keys do nothing.
+    fn focus_on_pane(&mut self, state: &str, when: &str) {
+        let f = win::wait_for(secs(1), || {
+            let f = win::focus_in(win::thread_of(self.main));
+            (f != self.main && !f.is_invalid()).then_some(f)
+        });
+        if f.is_none() {
+            self.rec.finding(
+                state,
+                "keyboard",
+                &format!("no pane has the keyboard focus {when} (Alt+F, arrows do nothing)"),
+                None,
+            );
+        }
+    }
+
     fn check_main(&mut self, name: &str, always: bool) {
         let main = self.main;
         self.rec.check(name, main, always);
@@ -378,9 +404,25 @@ impl Ctx {
 
     /// Opens a menu of the menu bar with Alt+key and returns the popup.
     fn open_menu(&self, key: char) -> Option<HWND> {
-        self.front();
-        win::key_with(&[VK_MENU], vk(key));
-        self.wait_window(MENU_CLASS, 3)
+        for attempt in 0..2 {
+            self.front();
+            win::key_with(&[VK_MENU], vk(key));
+            if let Some(m) = self.wait_window(MENU_CLASS, 2) {
+                if attempt > 0 {
+                    println!("  (Alt+{key} needed a second try)");
+                }
+                return Some(m);
+            }
+            let fg = win::foreground();
+            println!(
+                "  (Alt+{key}: no menu; foreground {} of pid {}, focus on {})",
+                win::class_of(fg),
+                win::pid_of(fg),
+                win::class_of(win::focus_in(win::thread_of(self.main)))
+            );
+            self.close_menus();
+        }
+        None
     }
 
     fn close_menus(&self) {
@@ -453,6 +495,7 @@ fn main_window(cx: &mut Ctx) -> Res {
     }
     cx.front();
     win::sleep(500);
+    cx.focus_on_pane("main-start", "at start");
     cx.check_main("main-start", true);
     let mask = cx.status_mask();
     cx.rec.stale("main-start", cx.main, &mask);
@@ -1157,6 +1200,7 @@ fn create_dialog(cx: &mut Ctx) -> Res {
             None,
         );
     }
+    cx.focus_on_pane("create", "after the dialog closes");
 
     // Through the menu this time, and do everything.
     cx.menu_command('A', 'C')?;

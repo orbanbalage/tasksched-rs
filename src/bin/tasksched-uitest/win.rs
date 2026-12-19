@@ -356,6 +356,10 @@ pub fn click(h: HWND) {
 }
 
 fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    // Real keyboards send a scan code as well, and some handling (menu
+    // mnemonics among it) goes by the scan code.
+    // SAFETY: plain value call.
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if up {
         flags |= KEYEVENTF_KEYUP;
@@ -371,6 +375,7 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
+                wScan: scan,
                 dwFlags: flags,
                 ..Default::default()
             },
@@ -380,8 +385,13 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 
 /// Presses `vk` with the given modifiers held.
 pub fn key_with(mods: &[VIRTUAL_KEY], vk: VIRTUAL_KEY) {
-    let mut v: Vec<INPUT> = mods.iter().map(|&m| key_input(m, false)).collect();
-    v.push(key_input(vk, false));
+    // Modifiers first, on their own, as a person presses them.
+    if !mods.is_empty() {
+        let down: Vec<INPUT> = mods.iter().map(|&m| key_input(m, false)).collect();
+        send_inputs(&down);
+        sleep(30);
+    }
+    let mut v = vec![key_input(vk, false)];
     v.push(key_input(vk, true));
     v.extend(mods.iter().rev().map(|&m| key_input(m, true)));
     send_inputs(&v);

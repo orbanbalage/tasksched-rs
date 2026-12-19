@@ -151,7 +151,14 @@ impl Rec {
         }
         win::sleep(500);
         let Some(after) = win::capture(r) else { return };
-        if let Some((n, bx)) = diff_masked(&before, &after, mask) {
+        // The title bar and its buttons are drawn by Windows (DWM), not the
+        // app, and their hover fade can still be running: leave them out.
+        let caption = RECT {
+            bottom: win::client_screen(top).top,
+            ..r
+        };
+        let mask: Vec<RECT> = mask.iter().copied().chain([caption]).collect();
+        if let Some((n, bx)) = diff_masked(&before, &after, &mask) {
             let file_a = self.save(&format!("{name}-before-repaint"), &before);
             let _ = self.save(&format!("{name}-after-repaint"), &after);
             self.finding(

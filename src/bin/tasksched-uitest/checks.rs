@@ -151,8 +151,12 @@ pub fn run(top: HWND, shot: Option<&Shot>, m: &Measure) -> Vec<Finding> {
         if !w.parent.is_invalid() {
             let pc = win::client_screen(w.parent);
             let pclass = win::class_of(w.parent);
-            // ComboBox and DateTimePicker draw their own children's frames.
+            // ComboBox and DateTimePicker draw their own children's frames,
+            // and a list view sizes its header to the columns' total width
+            // (clipped by the list, so nothing shows outside it).
+            let own_header = pclass == "SysListView32" && w.class == "SysHeader32";
             if !matches!(pclass.as_str(), "ComboBox" | "SysDateTimePick32")
+                && !own_header
                 && !contains(&pc, &w.rect, 1)
             {
                 out.push(Finding {
