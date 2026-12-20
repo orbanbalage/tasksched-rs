@@ -1,0 +1,3 @@
+// Resource ID 1 is the app icon: Explorer shows the lowest ID, and ui.rs
+// loads it with MAKEINTRESOURCE(1).
+1 ICON "tasksched.ico"

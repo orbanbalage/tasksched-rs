@@ -27,6 +27,8 @@ Requires Windows 10 or 11.
 
 You get `target\release\tasksched.exe` (the window) and `target\release\tasksched-bench.exe` (headless timings).
 
+The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py` ("rs" set in Alfa Slab One, SIL OFL, in `assets/fonts/`), and `build.rs` embeds it with the Windows SDK's `rc.exe`.
+
 ## Measure (please send me the results)
 
 Run these from an **administrator** terminal, so all tasks and the full history are visible. Make sure History is enabled (in taskschd.msc: Action > Enable All Tasks History) and has been on for a while.
@@ -70,6 +72,16 @@ cargo uitest                  # everything
 cargo uitest --quick          # only the first few folders of the tree (about 2 minutes)
 cargo uitest --only=create    # just the steps whose name contains "create"
 ```
+
+## Icon test
+
+`tests/icon_ui.rs` checks the app icon the way Windows shows it: inside `tasksched.exe`, as Explorer draws it at every view size (Small to Extra large, at 100 to 200 % display scale), and on the running window's title bar and taskbar. It is not part of a normal `cargo test`. Run it after a build:
+
+```
+cargo test --release --test icon_ui -- --ignored --nocapture
+```
+
+It starts the app for a few seconds but never clicks. Every image it checked is saved under `target\tmp\icon_ui\`.
 
 ## Unsafe code policy
 
