@@ -58,6 +58,16 @@ Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
 
+## Icon test
+
+`tests/icon_ui.rs` checks the app icon the way Windows shows it: inside `tasksched.exe`, as Explorer draws it at every view size (Small to Extra large, at 100 to 200 % display scale), and on the running window's title bar and taskbar. It is not part of a normal `cargo test`. Run it after a build:
+
+```
+cargo test --release --test icon_ui -- --ignored --nocapture
+```
+
+It starts the app for a few seconds but never clicks. Every image it checked is saved under `target\tmp\icon_ui\`.
+
 ## Unsafe code policy
 
 Nearly all `unsafe` here is Win32/COM FFI. Clippy enforces the rules (see `[lints]` in `Cargo.toml` and `clippy.toml`):

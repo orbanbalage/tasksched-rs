@@ -26,6 +26,10 @@ windows = { version = "0.101", features = [
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
+[dev-dependencies]
+# Extra Win32 APIs for tests/icon_ui.rs only; the app build doesn't get them.
+windows = { version = "0.101", features = ["Win32_UI_Shell"] }
+
 [build-dependencies]
 embed-manifest = "1.4"
 embed-resource = "3.0.12"
