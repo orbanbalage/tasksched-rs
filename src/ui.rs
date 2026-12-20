@@ -9,14 +9,17 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, UpdateWindow,
+    COLOR_BTNFACE, CreateFontIndirectW, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HBRUSH,
+    HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject,
+    UpdateWindow,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,7 +30,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_CONTROL, VK_DELETE, VK_F5, VK_RETURN,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_F5, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
@@ -234,6 +237,21 @@ fn folder_label(path: &str) -> &str {
     }
 }
 
+/// The app icon (resource ID 1, see assets/tasksched.rc) at the system's
+/// large or small icon size for the current DPI, or the stock application
+/// icon if the resource is missing (a build without a resource compiler).
+fn app_icon(hinst: HINSTANCE, size: _LI_METRIC) -> HICON {
+    const APP_ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1)); // MAKEINTRESOURCEW(1)
+    // SAFETY: `hinst` is this module's handle and APP_ICON is an integer
+    // resource ID, which LoadIconMetric and LoadIconW accept in place of a
+    // string pointer and never dereference. IDI_APPLICATION is a stock ID.
+    unsafe {
+        LoadIconMetric(Some(hinst), APP_ICON, size)
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    }
+}
+
 pub fn run(start: Instant) {
     // SAFETY: One-time window setup on the UI thread. Every struct passed by
     // pointer (`icc`, `wc`, `msg`, the cue banner text) is a local that
@@ -254,7 +272,8 @@ pub fn run(start: Instant) {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: app_icon(hinst.into(), LIM_LARGE),
+            hIconSm: app_icon(hinst.into(), LIM_SMALL),
             lpszClassName: class,
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as _),
             ..Default::default()
@@ -277,6 +296,7 @@ pub fn run(start: Instant) {
         )
         .expect("CreateWindowExW failed");
 
+        fit_on_screen(hwnd);
         let scale = GetDpiForWindow(hwnd).max(96) as i32;
         let px = |v: i32| v * scale / 96;
         let font = ui_font();
@@ -362,6 +382,9 @@ pub fn run(start: Instant) {
             WINDOW_EX_STYLE::default(),
             STATUSCLASSNAMEW,
             PCWSTR::null(),
+            // No SBARS_TOOLTIPS: it only shows a tip for text the bar itself
+            // cuts off, and we shorten the text with "…" first. Our own
+            // tooltip (`make_status_tip`) shows the full text instead.
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SBARS_SIZEGRIP),
             0,
             0,
@@ -383,6 +406,7 @@ pub fn run(start: Instant) {
                 );
             }
         }
+        make_status_tip(hwnd, status, hinst.into());
 
         let (cmd_tx, cmd_rx) = channel();
         let (hist_tx, hist_rx) = channel();
@@ -422,6 +446,10 @@ pub fn run(start: Instant) {
         });
         layout(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        // The window may have been activated before its panes existed.
+        if GetForegroundWindow() == hwnd {
+            focus_pane(hwnd);
+        }
         let _ = UpdateWindow(hwnd);
         let first_window = start.elapsed();
         with_state(|s| s.tasks_status = format!("Window in {}. Loading tasks…", ms(first_window)));
@@ -439,7 +467,7 @@ pub fn run(start: Instant) {
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
             if let Some(d) = dialog::current() {
                 // One Esc closes the dialog from any tab or control.
-                if dialog::handle_escape(&msg) {
+                if dialog::handle_escape(&msg) || dialog::handle_tab(&msg) {
                     continue;
                 }
                 // Tab and Enter inside the Create/Properties dialog.
@@ -764,6 +792,34 @@ fn make_list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
     }
 }
 
+/// Shrinks and moves the new (still hidden) window so it fits in the work
+/// area of its monitor: the fixed 1400x850 start size ran under the taskbar
+/// and off small screens (seen in cargo uitest-sandbox).
+fn fit_on_screen(hwnd: HWND) {
+    // SAFETY: plain queries on our own window; `wr` and `mi` are writable
+    // locals with their sizes set where needed.
+    unsafe {
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &raw mut wr);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &raw mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let w = (wr.right - wr.left).min(work.right - work.left);
+        let h = (wr.bottom - wr.top).min(work.bottom - work.top);
+        let x = wr.left.clamp(work.left, work.right - w);
+        let y = wr.top.clamp(work.top, work.bottom - h);
+        if (x, y, w, h) != (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top) {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
 fn layout(hwnd: HWND) {
     let Some((tree, tasks_lv, label, filter, hist_lv, status, split_x)) = with_state(|s| {
         (
@@ -790,7 +846,9 @@ fn layout(hwnd: HWND) {
         let px = |v: i32| v * scale / 96;
         let h = (rc.bottom - (src.bottom - src.top)).max(0);
         let gap = px(4);
-        let x = split_x.min(rc.right / 2);
+        // The tree never takes more than a third, so the lists stay usable
+        // in a small window.
+        let x = split_x.min(rc.right / 3);
         let w = (rc.right - x - gap).max(0);
         let _ = MoveWindow(tree, 0, 0, x, h, true);
         let tasks_h = h * 45 / 100;
@@ -802,22 +860,217 @@ fn layout(hwnd: HWND) {
         let _ = MoveWindow(filter, x + gap + lw, fy, (w - lw).max(0), fh, true);
         let hy = fy + fh + gap;
         let _ = MoveWindow(hist_lv, x + gap, hy, w, (h - hy).max(0), true);
+        fill_last_column(tasks_lv);
+        fill_last_column(hist_lv);
+        // Moving a pane keeps the bits Windows thinks are still valid; after
+        // maximize/restore some of those were old paint (seen by cargo
+        // uitest). Repaint every pane in full.
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+        );
+    }
+    refresh_status();
+}
+
+/// Stretches or shrinks a list's last column to end exactly at the list's
+/// right edge, so there is no horizontal scroll bar with a few pixels to
+/// scroll and no empty header section. If that would leave the last column
+/// narrower than 120 px (at 96 DPI), it keeps its width and the list
+/// scrolls instead. Called after layout and whenever the row count changes
+/// (a vertical scroll bar coming or going changes the room).
+fn fill_last_column(lv: HWND) {
+    // SAFETY: integer-only ListView/header messages on our own list, and
+    // `rc` is a writable local.
+    unsafe {
+        let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as _);
+        let n = SendMessageW(header, HDM_GETITEMCOUNT, None, None).0;
+        if n <= 0 {
+            return;
+        }
+        let last = (n - 1) as usize;
+        let others: i32 = (0..last)
+            .map(|i| SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None).0 as i32)
+            .sum();
+        let mut rc = RECT::default();
+        let _ = GetClientRect(lv, &raw mut rc);
+        let room = rc.right - others;
+        let min = 120 * GetDpiForWindow(lv).max(96) as i32 / 96;
+        let now = SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(last)), None).0 as i32;
+        if room >= min && room != now {
+            SendMessageW(
+                lv,
+                LVM_SETCOLUMNWIDTH,
+                Some(WPARAM(last)),
+                Some(LPARAM(room as isize)),
+            );
+        }
+    }
+}
+
+/// The tooltip of the status bar parts (see `refresh_status`).
+static STATUS_TIP: AtomicIsize = AtomicIsize::new(0);
+
+/// Creates the tooltip that shows a status bar part's full text, with one
+/// tool per part; `refresh_status` sets their rectangles and text.
+fn make_status_tip(owner: HWND, status: HWND, hinst: HINSTANCE) {
+    // SAFETY: creates a tooltip owned by our window; each TTTOOLINFOW is a
+    // local that outlives the synchronous SendMessageW reading it, and the
+    // empty text buffer is copied by the tooltip.
+    unsafe {
+        let Ok(tip) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+        let wide_px = 600 * GetDpiForWindow(owner).max(96) as isize / 96;
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(wide_px)));
+        let mut none = [0u16];
+        for i in 0..2 {
+            let ti = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_SUBCLASS,
+                hwnd: status,
+                uId: i,
+                lpszText: PWSTR(none.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                tip,
+                TTM_ADDTOOLW,
+                None,
+                Some(LPARAM((&raw const ti) as isize)),
+            );
+        }
+        STATUS_TIP.store(tip.0 as isize, Ordering::Relaxed);
     }
 }
 
 fn refresh_status() {
-    let Some((status, text)) = with_state(|s| {
-        (
-            s.status,
-            format!("{}    |    {}", s.tasks_status, s.hist_status),
-        )
-    }) else {
+    let Some((status, tasks_text, hist_text)) =
+        with_state(|s| (s.status, s.tasks_status.clone(), s.hist_status.clone()))
+    else {
         return;
     };
-    let w = wide(&text);
-    // SAFETY: `w` is a NUL-terminated UTF-16 buffer that outlives the call.
+    // Two parts, tasks and History. When the window is too narrow for the
+    // whole line, each part ends in "…" and its tooltip shows the full text.
+    // SAFETY: `status` is our status bar; every buffer passed to it is a
+    // local that outlives the synchronous SendMessageW reading it, and the
+    // DC is released before returning.
     unsafe {
-        let _ = SetWindowTextW(status, PCWSTR(w.as_ptr()));
+        let mut rc = RECT::default();
+        let _ = GetClientRect(status, &raw mut rc);
+        let px = |v: i32| v * GetDpiForWindow(status).max(96) as i32 / 96;
+        let avail = (rc.right - px(24)).max(0); // leave the size grip free
+        let pad = px(12);
+        let dc = GetDC(Some(status));
+        let font = HFONT(SendMessageW(status, WM_GETFONT, None, None).0 as _);
+        let old = SelectObject(dc, font.into());
+        let width = |t: &[u16]| {
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, t, &raw mut sz);
+            sz.cx
+        };
+        let tasks_w: Vec<u16> = tasks_text.encode_utf16().collect();
+        let hist_w: Vec<u16> = hist_text.encode_utf16().collect();
+        let (tw, hw) = (width(&tasks_w) + pad, width(&hist_w) + pad);
+        let first = if tw + hw <= avail {
+            tw
+        } else {
+            // Share the shortfall: neither part gets less than half unless
+            // the other one needs less than its half.
+            tw.min((avail / 2).max(avail - hw))
+        };
+        let fit = |t: &[u16], room: i32| -> Vec<u16> {
+            if width(t) <= room {
+                return t.to_vec();
+            }
+            let dots = [0x2026u16];
+            let mut n = t.len();
+            while n > 0 {
+                n -= 1;
+                let mut v = t[..n].to_vec();
+                v.extend_from_slice(&dots);
+                if width(&v) <= room {
+                    return v;
+                }
+            }
+            Vec::new()
+        };
+        let parts = [
+            (fit(&tasks_w, first - pad), &tasks_w),
+            (fit(&hist_w, avail - first - pad), &hist_w),
+        ];
+        SelectObject(dc, old);
+        ReleaseDC(Some(status), dc);
+
+        let edges = [first, -1];
+        SendMessageW(
+            status,
+            SB_SETPARTS,
+            Some(WPARAM(edges.len())),
+            Some(LPARAM(edges.as_ptr() as isize)),
+        );
+        for (i, (shown, full)) in parts.iter().enumerate() {
+            let mut shown = shown.to_vec();
+            shown.push(0);
+            let mut full = full.to_vec();
+            full.push(0);
+            SendMessageW(
+                status,
+                SB_SETTEXTW,
+                Some(WPARAM(i)),
+                Some(LPARAM(shown.as_ptr() as isize)),
+            );
+            // The part's tooltip: its full text when "…" cut it, else none
+            // (a tool with empty text shows nothing).
+            let tip = HWND(STATUS_TIP.load(Ordering::Relaxed) as *mut _);
+            if !tip.is_invalid() {
+                let mut ti = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    hwnd: status,
+                    uId: i,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    status,
+                    SB_GETRECT,
+                    Some(WPARAM(i)),
+                    Some(LPARAM((&raw mut ti.rect) as isize)),
+                );
+                SendMessageW(
+                    tip,
+                    TTM_NEWTOOLRECTW,
+                    None,
+                    Some(LPARAM((&raw const ti) as isize)),
+                );
+                let mut none = [0u16];
+                ti.lpszText = if shown == full {
+                    PWSTR(none.as_mut_ptr())
+                } else {
+                    PWSTR(full.as_mut_ptr())
+                };
+                SendMessageW(
+                    tip,
+                    TTM_UPDATETIPTEXTW,
+                    None,
+                    Some(LPARAM((&raw const ti) as isize)),
+                );
+            }
+        }
     }
 }
 
@@ -836,7 +1089,13 @@ fn selected_path() -> Option<String> {
     if i < 0 {
         return None;
     }
-    with_state(|s| s.visible.get(i as usize).map(|&r| s.rows[r].path.clone())).flatten()
+    with_state(|s| {
+        s.visible
+            .get(i as usize)
+            .and_then(|&r| s.rows.get(r))
+            .map(|row| row.path.clone())
+    })
+    .flatten()
 }
 
 fn select_task_row(lv: HWND, index: Option<usize>) {
@@ -904,6 +1163,7 @@ fn rebuild_visible(keep: Option<String>) {
         );
         let _ = InvalidateRect(Some(lv), None, false);
     }
+    fill_last_column(lv);
     // Only touch the selection when it moved, so a background refresh never
     // scrolls the list away from where the user is looking.
     let unchanged = match sel {
@@ -1018,6 +1278,7 @@ fn request_history(path: Option<String>) {
     unsafe {
         SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)));
     }
+    fill_last_column(lv);
     refresh_status();
 }
 
@@ -1050,6 +1311,7 @@ fn apply_hist_filter() {
         SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(n)), Some(LPARAM(0)));
         let _ = InvalidateRect(Some(lv), None, false);
     }
+    fill_last_column(lv);
     refresh_status();
 }
 
@@ -1109,6 +1371,9 @@ fn on_tasks(msg: TasksMsg) {
 }
 
 fn on_action(msg: ActionMsg) {
+    // Read the selection before the rows change: `visible` holds indexes
+    // into `rows` until rebuild_visible, so a removed row leaves it stale.
+    let keep = selected_path().or(Some(msg.path.clone()));
     let failed = with_state(|s| {
         let idx = s.rows.iter().position(|r| r.path == msg.path);
         match (&msg.result, idx) {
@@ -1135,7 +1400,6 @@ fn on_action(msg: ActionMsg) {
         }
     })
     .flatten();
-    let keep = selected_path().or(Some(msg.path.clone()));
     rebuild_visible(keep);
     refresh_status();
     if let Some((lv, err)) = failed {
@@ -1275,6 +1539,7 @@ fn on_hist_newer(msg: HistMsg) {
             }
             let _ = InvalidateRect(Some(lv), None, false);
         }
+        fill_last_column(lv);
     }
     refresh_status();
 }
@@ -1599,12 +1864,12 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                     ID_TASKS => s
                         .visible
                         .get(row)
-                        .and_then(|&r| s.cells[r].get(col))
+                        .and_then(|&r| s.cells.get(r)?.get(col))
                         .map(|v| v.as_ptr()),
                     _ => s
                         .hist_visible
                         .get(row)
-                        .and_then(|&r| s.hist[r].cols.get(col))
+                        .and_then(|&r| s.hist.get(r)?.cols.get(col))
                         .map(|v| v.as_ptr()),
                 })
                 .flatten();
@@ -1628,7 +1893,8 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 let path = with_state(|s| {
                     s.visible
                         .get(nm.iItem as usize)
-                        .map(|&r| s.rows[r].path.clone())
+                        .and_then(|&r| s.rows.get(r))
+                        .map(|row| row.path.clone())
                 })
                 .flatten();
                 if path.is_some() {
@@ -1687,6 +1953,26 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     LRESULT(0)
 }
 
+/// The pane that had the focus when the main window was last deactivated.
+static LAST_FOCUS: AtomicIsize = AtomicIsize::new(0);
+
+/// Gives the focus back to the pane that last had it, or the folder tree.
+fn focus_pane(hwnd: HWND) {
+    let last = HWND(LAST_FOCUS.load(Ordering::Relaxed) as *mut _);
+    // SAFETY: plain window queries and SetFocus on our own child windows.
+    unsafe {
+        let target = if IsChild(hwnd, last).as_bool() && IsWindowVisible(last).as_bool() {
+            last
+        } else {
+            // Not through `with_state`: this runs inside other handlers.
+            GetDlgItem(Some(hwnd), ID_TREE as i32).unwrap_or_default()
+        };
+        if !target.is_invalid() {
+            let _ = SetFocus(Some(target));
+        }
+    }
+}
+
 /// Main window procedure.
 ///
 /// # Safety
@@ -1719,6 +2005,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_INBOX => {
             drain_inbox();
+            LRESULT(0)
+        }
+        // Keep the keyboard focus on a pane, never on the main window
+        // itself: with the focus there, Alt+F / Alt+A don't open the menus
+        // and arrow keys do nothing (at start and after a dialog closes).
+        // A minimized window keeps Windows' own handling.
+        WM_ACTIVATE if wparam.0 >> 16 == 0 => {
+            // SAFETY: plain focus queries and calls on our own windows.
+            unsafe {
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    let f = GetFocus();
+                    if IsChild(hwnd, f).as_bool() {
+                        LAST_FOCUS.store(f.0 as isize, Ordering::Relaxed);
+                    }
+                } else {
+                    focus_pane(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            focus_pane(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {

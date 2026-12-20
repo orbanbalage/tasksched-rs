@@ -10,8 +10,9 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SetBkColor,
+    COLOR_WINDOW, FillRect, GetDC, GetSysColor, GetSysColorBrush, GetTextMetricsW, HBRUSH, HDC,
+    HFONT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC,
+    SelectObject, SetBkColor, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -20,7 +21,9 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -115,6 +118,27 @@ fn set_text(h: HWND, s: &str) {
     }
 }
 
+/// Shows a multi-line edit's vertical scroll bar only while its text is
+/// taller than the box, instead of a greyed-out bar on an empty box.
+fn fit_scrollbar(edit: HWND) {
+    // SAFETY: plain messages and GDI calls on our own edit; `tm` and `rc`
+    // are locals, and the DC is released before returning.
+    unsafe {
+        let lines = SendMessageW(edit, EM_GETLINECOUNT, None, None).0.max(1) as i32;
+        let mut rc = RECT::default();
+        SendMessageW(edit, EM_GETRECT, None, Some(LPARAM((&raw mut rc) as isize)));
+        let font = HFONT(SendMessageW(edit, WM_GETFONT, None, None).0 as _);
+        let dc = GetDC(Some(edit));
+        let old = SelectObject(dc, font.into());
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &raw mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(Some(edit), dc);
+        let fits = tm.tmHeight <= 0 || lines * tm.tmHeight <= rc.bottom - rc.top;
+        let _ = ShowScrollBar(edit, SB_VERT, !fits);
+    }
+}
+
 fn checked(h: HWND) -> bool {
     // SAFETY: BM_GETCHECK carries no pointers; a stale handle just returns 0.
     unsafe { SendMessageW(h, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize }
@@ -140,6 +164,48 @@ fn list_selection(lv: HWND) -> Option<usize> {
     }
     .0;
     (i >= 0).then_some(i as usize)
+}
+
+/// The single column fills the list's width (no empty header section on the
+/// right, whether or not a scroll bar shows).
+fn fit_column(lv: HWND) {
+    // SAFETY: LVM_SETCOLUMNWIDTH carries only integers.
+    unsafe {
+        SendMessageW(
+            lv,
+            LVM_SETCOLUMNWIDTH,
+            Some(WPARAM(0)),
+            Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)),
+        );
+    }
+}
+
+/// Delete (and, for actions, Update selected) only work on a selected row,
+/// so they are greyed out without one. Uses no dialog state, because list
+/// notifications can arrive while that state is borrowed.
+fn update_list_buttons(lv: HWND) {
+    // SAFETY: plain window queries and EnableWindow on our own controls; a
+    // missing button gives a null handle that EnableWindow just rejects.
+    unsafe {
+        let on = list_selection(lv).is_some();
+        let page = GetParent(lv).unwrap_or_default();
+        let ids: &[u16] = match GetDlgCtrlID(lv) as u16 {
+            ID_TRIG_LIST => &[ID_TRIG_DELETE],
+            ID_ACT_LIST => &[ID_ACT_DELETE, ID_ACT_UPDATE],
+            _ => &[],
+        };
+        for &id in ids {
+            if let Ok(b) = GetDlgItem(Some(page), i32::from(id)) {
+                // Disabling the focused button (Delete just removed the
+                // last selected row) would leave no control with the focus,
+                // and Tab would do nothing: give it to the list first.
+                if !on && GetFocus() == b {
+                    let _ = SetFocus(Some(lv));
+                }
+                let _ = EnableWindow(b, on);
+            }
+        }
+    }
 }
 
 fn fill_list(lv: HWND, items: &[String]) {
@@ -486,6 +552,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
             "",
+            // The scroll bar comes and goes with the text: `fit_scrollbar`.
             WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32,
             x0 + 100,
             y0 + 68,
@@ -673,6 +740,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             description,
             &spec.description.replace("\r\n", "\n").replace('\n', "\r\n"),
         );
+        fit_scrollbar(description);
         let _ = EnableWindow(password, spec.needs_password);
         set_checked(enabled, spec.enabled);
         set_checked(highest, spec.highest);
@@ -786,6 +854,10 @@ fn refresh_lists() {
     };
     fill_list(tl, &trig);
     fill_list(al, &acts);
+    for lv in [tl, al] {
+        fit_column(lv);
+        update_list_buttons(lv);
+    }
 }
 
 fn selected_kind() -> TriggerKind {
@@ -1078,6 +1150,33 @@ pub fn on_saved(result: &Result<String, String>) {
 
 /// Esc pressed anywhere in the dialog: close it, unless a drop-down list is
 /// open (then Esc just closes the list). Returns whether it was handled.
+/// Tab and Shift+Tab move out of the multi-line Description box like out of
+/// any other field (a multi-line edit would otherwise keep the focus and
+/// trap keyboard users). Ctrl+Tab still types a tab character.
+pub fn handle_tab(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_TAB.0) {
+        return false;
+    }
+    let Some((dlg, desc)) = with_dlg(|d| (d.hwnd, d.description)) else {
+        return false;
+    };
+    if msg.hwnd != desc {
+        return false;
+    }
+    // SAFETY: plain key-state and window queries, and SetFocus on a control
+    // of our own dialog.
+    unsafe {
+        if GetKeyState(i32::from(VK_CONTROL.0)) < 0 {
+            return false;
+        }
+        let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+        if let Ok(next) = GetNextDlgTabItem(dlg, Some(desc), back) {
+            let _ = SetFocus(Some(next));
+        }
+    }
+    true
+}
+
 pub fn handle_escape(msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_ESCAPE.0) {
         return false;
@@ -1088,11 +1187,26 @@ pub fn handle_escape(msg: &MSG) -> bool {
     if !inside {
         return false; // e.g. a date picker's calendar popup
     }
-    let kind = with_dlg(|d| d.trig_kind).unwrap_or_default();
-    // SAFETY: CB_GETDROPPEDSTATE carries no pointers.
-    let dropped = unsafe { SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0 };
-    if dropped {
+    let (kind, date) = with_dlg(|d| (d.trig_kind, d.trig_date)).unwrap_or_default();
+    // An open drop-down list or calendar closes first; the dialog stays.
+    // The date picker keeps the keyboard focus while its calendar is open.
+    // SAFETY: CB_GETDROPPEDSTATE and DTM_GETMONTHCAL carry no pointers.
+    let (list_open, calendar_open) = unsafe {
+        (
+            SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0,
+            SendMessageW(date, DTM_GETMONTHCAL, None, None).0 != 0,
+        )
+    };
+    if list_open {
         return false;
+    }
+    if calendar_open {
+        // Straight to the picker: IsDialogMessage would turn Esc into Cancel.
+        // SAFETY: `msg` is the message GetMessageW just filled in.
+        unsafe {
+            DispatchMessageW(msg);
+        }
+        return true;
     }
     close();
     true
@@ -1177,6 +1291,15 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_LIMIT => {
                         with_dlg(|d| EnableWindow(d.limit_hours, checked(d.limit)));
                     }
+                    // The Description box (the only multi-line edit). Not
+                    // through `with_dlg`: code that holds it sets edit text.
+                    _ if code == EN_CHANGE => {
+                        let edit = HWND(lparam.0 as _);
+                        let style = GetWindowLongW(edit, GWL_STYLE) as u32;
+                        if style & ES_MULTILINE as u32 != 0 {
+                            fit_scrollbar(edit);
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -1193,7 +1316,9 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if (nm.uNewState & LVIS_SELECTED.0) != 0 {
                             on_action_selected();
                         }
+                        update_list_buttons(hdr.hwndFrom);
                     }
+                    (ID_TRIG_LIST, LVN_ITEMCHANGED) => update_list_buttons(hdr.hwndFrom),
                     _ => {}
                 }
                 LRESULT(0)

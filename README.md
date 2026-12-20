@@ -27,6 +27,8 @@ Requires Windows 10 or 11.
 
 You get `target\release\tasksched.exe` (the window) and `target\release\tasksched-bench.exe` (headless timings).
 
+The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py` ("rs" set in Alfa Slab One, SIL OFL, in `assets/fonts/`), and `build.rs` embeds it with the Windows SDK's `rc.exe`.
+
 ## Measure (please send me the results)
 
 Run these from an **administrator** terminal, so all tasks and the full history are visible. Make sure History is enabled (in taskschd.msc: Action > Enable All Tasks History) and has been on for a while.
@@ -56,6 +58,44 @@ Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch
 - An installer is still to come (rest of step 4).
 - History shows time, event ID, level and category. The full event message is not rendered yet.
 - Tasks the current user isn't allowed to read are skipped.
+
+## UI test (slow, opt-in)
+
+`cargo uitest` starts the real app and clicks through everything a user can click: every menu, every folder in the tree, both lists and their column headers, the History filter, the right-click menu, Run/End/Enable/Disable/Delete, and the Create Task and Properties dialogs (every tab, button, check box, trigger type, the date picker and Browse). Each screen gets automatic checks for cut-off text, overlapping controls, controls sticking out of their parent, scroll bars with nothing to scroll, label backgrounds that don't match, and leftover paint (after a repaint, a resize, or switching tabs). It also notices hangs, crashes and the keyboard focus getting lost or stuck.
+
+- It is never built by `cargo build`, `cargo test` or `cargo run` (it needs the `uitest` feature).
+- It only changes its own throwaway tasks in a `\TaskschedUITest` folder and deletes them at the end.
+- It sends real mouse and keyboard input, so don't touch the PC while it runs. A full run takes about 4 minutes.
+- Screenshots and `report.md` go to `target\uitest\<date-time>\`. The exit code is non-zero if anything was found.
+
+```
+cargo uitest                  # everything
+cargo uitest --quick          # only the first few folders of the tree (about 2 minutes)
+cargo uitest --only=create    # just the steps whose name contains "create"
+```
+
+### In Windows Sandbox
+
+`cargo uitest-sandbox` runs the same test inside a fresh Windows Sandbox, so its mouse and keyboard input stays in there and you can keep using the PC. It builds both exes, starts a sandbox with no network, copies the exes in, runs the test, copies the report back to `target\uitest\sandbox-<date-time>\` and always destroys the sandbox. `--quick` and `--only=` work as above.
+
+- Needs Windows 11 Pro, Enterprise or Education 24H2 or later with Windows Sandbox turned on, and the [sandbox-mcp](https://github.com/shanselman/sandbox-mcp/releases) CLI: unpack its portable ZIP and set `SBX` to the full path of its `sbx.cmd` (or put that folder on the PATH). `sbx doctor` checks the PC.
+- The sandbox window may be minimized or covered while it runs. Starting the sandbox adds about 25 seconds: a quick run takes about 3½ minutes, a full one about 4½.
+- Not covered there: your own tasks and their History (the sandbox has a fresh Task Scheduler with only Windows' own tasks) and your own display scale (the sandbox runs at 100 %).
+
+```
+$env:SBX = "C:\path\to\sandbox-mcp\sbx.cmd"   # where you unpacked the ZIP
+cargo uitest-sandbox --quick
+```
+
+## Icon test
+
+`tests/icon_ui.rs` checks the app icon the way Windows shows it: inside `tasksched.exe`, as Explorer draws it at every view size (Small to Extra large, at 100 to 200 % display scale), and on the running window's title bar and taskbar. It is not part of a normal `cargo test`. Run it after a build:
+
+```
+cargo test --release --test icon_ui -- --ignored --nocapture
+```
+
+It starts the app for a few seconds but never clicks. Every image it checked is saved under `target\tmp\icon_ui\`.
 
 ## Unsafe code policy
 

@@ -26,8 +26,29 @@ windows = { version = "0.101", features = [
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
+[features]
+# Only for the UI test runner (`cargo uitest`); the app doesn't use these.
+uitest = [
+  "windows/Win32_Graphics_Dwm",
+  "windows/Win32_System_Threading",
+  "windows/Win32_System_Memory",
+  "windows/Win32_System_Diagnostics_Debug",
+]
+
+[[bin]]
+name = "tasksched-uitest"
+path = "src/bin/tasksched-uitest/main.rs"
+# Not built by `cargo build`, `cargo test` or `cargo run`; use `cargo uitest`.
+required-features = ["uitest"]
+test = false
+
+[dev-dependencies]
+# Extra Win32 APIs for tests/icon_ui.rs only; the app build doesn't get them.
+windows = { version = "0.101", features = ["Win32_UI_Shell"] }
+
 [build-dependencies]
 embed-manifest = "1.4"
+embed-resource = "3.0.12"
 
 [profile.release]
 opt-level = 3
