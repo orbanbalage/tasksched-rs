@@ -22,7 +22,7 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
@@ -196,6 +196,12 @@ fn update_list_buttons(lv: HWND) {
         };
         for &id in ids {
             if let Ok(b) = GetDlgItem(Some(page), i32::from(id)) {
+                // Disabling the focused button (Delete just removed the
+                // last selected row) would leave no control with the focus,
+                // and Tab would do nothing: give it to the list first.
+                if !on && GetFocus() == b {
+                    let _ = SetFocus(Some(lv));
+                }
                 let _ = EnableWindow(b, on);
             }
         }
