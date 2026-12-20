@@ -116,8 +116,8 @@ impl Image {
 
     fn save_png(&self, path: &Path) {
         let mut rgba = Vec::with_capacity(self.bgra.len());
-        for p in self.bgra.chunks_exact(4) {
-            rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        for [b, g, r, a] in self.bgra.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[*r, *g, *b, *a]);
         }
         std::fs::write(path, png(self.w, self.h, &rgba)).expect("write PNG");
     }
