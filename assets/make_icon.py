@@ -78,12 +78,12 @@ def render(size):
             d.line([c + r1 * math.cos(a), c + r1 * math.sin(a), c + r2 * math.cos(a), c + r2 * math.sin(a)],
                    fill=INK, width=int(S * (0.022 if major else 0.014)))
 
-    # "rs" on the lower face
-    if size >= 32:
-        f = ImageFont.truetype(FONT, int(R_face * (0.58 if size >= 48 else 0.74)))
+    # "rs" on the lower face, larger at small sizes so it stays legible
+    if size:
+        f = ImageFont.truetype(FONT, int(R_face * (0.58 if size >= 48 else 0.74 if size >= 32 else 1.0)))
         # centre the lowercase letters by their ink, not the font's line box
         x0, y0, x1, y1 = d.textbbox((0, 0), "rs", font=f, anchor="ls")
-        tx, ty = c, c + R_face * 0.43
+        tx, ty = c, c + R_face * (0.43 if not small else 0.50)
         d.text((tx - (x0 + x1) / 2, ty - (y0 + y1) / 2), "rs", font=f, fill=RUST + (255,), anchor="ls")
 
     # hands at 3 o'clock: minute to 12, hour to 3
@@ -99,7 +99,7 @@ def render(size):
     return im.resize((size, size), Image.LANCZOS)
 
 
-sizes = [16, 20, 24, 32, 40, 48, 64, 256]
+sizes = [16, 20, 24, 32, 40, 48, 64, 72, 80, 96, 128, 256]
 imgs = [render(s) for s in sizes]
 out = sys.argv[1]
 imgs[-1].save(out + ".ico", format="ICO", sizes=[(s, s) for s in sizes], append_images=imgs[:-1])
