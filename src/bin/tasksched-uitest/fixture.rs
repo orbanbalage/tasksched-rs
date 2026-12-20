@@ -27,6 +27,8 @@ const XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
   <Triggers><TimeTrigger><StartBoundary>2099-01-01T23:59:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <Hidden>false</Hidden>
