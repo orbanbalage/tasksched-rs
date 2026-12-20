@@ -2,3 +2,11 @@
 # Slow, opt-in UI test: drives the real app with mouse and keyboard input and
 # writes screenshots and a report to target\uitest\<time>\. See README.
 uitest = "run --release --features uitest --bin tasksched-uitest --"
+# The same test inside a fresh Windows Sandbox (needs the sandbox-mcp CLI),
+# so the PC stays usable while it runs. See README.
+uitest-sandbox = "run --release --features uitest --bin tasksched-uitest -- --sandbox"
+
+# Link the C runtime into the exes: they must start on a clean PC (or in a
+# fresh Windows Sandbox) without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

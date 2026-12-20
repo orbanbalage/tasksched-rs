@@ -73,6 +73,19 @@ cargo uitest --quick          # only the first few folders of the tree (about 2 
 cargo uitest --only=create    # just the steps whose name contains "create"
 ```
 
+### In Windows Sandbox
+
+`cargo uitest-sandbox` runs the same test inside a fresh Windows Sandbox, so its mouse and keyboard input stays in there and you can keep using the PC. It builds both exes, starts a sandbox with no network, copies the exes in, runs the test, copies the report back to `target\uitest\sandbox-<date-time>\` and always destroys the sandbox. `--quick` and `--only=` work as above.
+
+- Needs Windows 11 Pro, Enterprise or Education 24H2 or later with Windows Sandbox turned on, and the [sandbox-mcp](https://github.com/shanselman/sandbox-mcp/releases) CLI: unpack its portable ZIP and set `SBX` to the full path of its `sbx.cmd` (or put that folder on the PATH). `sbx doctor` checks the PC.
+- The sandbox window may be minimized or covered while it runs. Starting the sandbox adds about 25 seconds: a quick run takes about 3½ minutes, a full one about 4½.
+- Not covered there: your own tasks and their History (the sandbox has a fresh Task Scheduler with only Windows' own tasks) and your own display scale (the sandbox runs at 100 %).
+
+```
+$env:SBX = "C:\path\to\sandbox-mcp\sbx.cmd"   # where you unpacked the ZIP
+cargo uitest-sandbox --quick
+```
+
 ## Icon test
 
 `tests/icon_ui.rs` checks the app icon the way Windows shows it: inside `tasksched.exe`, as Explorer draws it at every view size (Small to Extra large, at 100 to 200 % display scale), and on the running window's title bar and taskbar. It is not part of a normal `cargo test`. Run it after a build:

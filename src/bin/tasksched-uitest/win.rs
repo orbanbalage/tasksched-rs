@@ -574,3 +574,15 @@ pub fn alive(h: HWND) -> bool {
     // SAFETY: plain query; a destroyed handle returns false.
     unsafe { IsWindow(Some(h)) }.as_bool()
 }
+
+/// The whole primary screen in screen pixels.
+pub fn screen_rect() -> RECT {
+    // SAFETY: GetSystemMetrics takes and returns plain integers.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    }
+}

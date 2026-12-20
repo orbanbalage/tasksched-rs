@@ -18,12 +18,17 @@ mod png;
 #[cfg(windows)]
 mod record;
 #[cfg(windows)]
+mod sandbox;
+#[cfg(windows)]
 mod scenarios;
 #[cfg(windows)]
 mod win;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
+    if std::env::args().any(|a| a == "--sandbox") {
+        return sandbox::main(&scenarios::stamp());
+    }
     scenarios::main()
 }
 
