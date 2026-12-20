@@ -1,8 +1,8 @@
 # Generates assets/tasksched.ico (and a 256 px PNG) from scratch with Pillow.
 # Original artwork: a wall clock with a silver bezel, a Rust-orange quarter
-# (the scheduled span) and an "RS" mark. Nothing is copied from Windows icons.
+# (the scheduled span) and an "rs" mark. Nothing is copied from Windows icons.
 # Usage: python3 assets/make_icon.py assets/tasksched
-# The RS uses Alfa Slab One (SIL OFL 1.1, assets/fonts/), the Rust website's
+# The "rs" uses Alfa Slab One (SIL OFL 1.1, assets/fonts/), the Rust website's
 # display face, in Rust orange #D34516.
 import math
 import os
@@ -78,10 +78,13 @@ def render(size):
             d.line([c + r1 * math.cos(a), c + r1 * math.sin(a), c + r2 * math.cos(a), c + r2 * math.sin(a)],
                    fill=INK, width=int(S * (0.022 if major else 0.014)))
 
-    # "RS" on the lower face
+    # "rs" on the lower face
     if size >= 32:
-        f = ImageFont.truetype(FONT, int(R_face * (0.44 if size >= 48 else 0.58)))
-        d.text((c, c + R_face * 0.43), "RS", font=f, fill=RUST + (255,), anchor="mm")
+        f = ImageFont.truetype(FONT, int(R_face * (0.58 if size >= 48 else 0.74)))
+        # centre the lowercase letters by their ink, not the font's line box
+        x0, y0, x1, y1 = d.textbbox((0, 0), "rs", font=f, anchor="ls")
+        tx, ty = c, c + R_face * 0.43
+        d.text((tx - (x0 + x1) / 2, ty - (y0 + y1) / 2), "rs", font=f, fill=RUST + (255,), anchor="ls")
 
     # hands at 3 o'clock: minute to 12, hour to 3
     hw = int(S * (0.075 if small else 0.034 if size < 48 else 0.026))

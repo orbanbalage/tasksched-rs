@@ -27,7 +27,7 @@ Requires Windows 10 or 11.
 
 You get `target\release\tasksched.exe` (the window) and `target\release\tasksched-bench.exe` (headless timings).
 
-The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py` (RS set in Alfa Slab One, SIL OFL, in `assets/fonts/`), and `build.rs` embeds it with the Windows SDK's `rc.exe`.
+The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py` ("rs" set in Alfa Slab One, SIL OFL, in `assets/fonts/`), and `build.rs` embeds it with the Windows SDK's `rc.exe`.
 
 ## Measure (please send me the results)
 
