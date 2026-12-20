@@ -71,6 +71,18 @@ cargo uitest --quick          # only the first few folders of the tree (about 2 
 cargo uitest --only=create    # just the steps whose name contains "create"
 ```
 
+### In Windows Sandbox
+
+`cargo uitest-sandbox` runs the same test inside a fresh Windows Sandbox, so its mouse and keyboard input stays in there and you can keep using the PC. It builds both exes, starts a sandbox with no network, copies the exes in, runs the test, copies the report back to `target\uitest\sandbox-<date-time>\` and always destroys the sandbox. `--quick` and `--only=` work as above.
+
+- Needs Windows 11 Pro, Enterprise or Education 24H2 or later with Windows Sandbox turned on, and the [sandbox-mcp](https://github.com/shanselman/sandbox-mcp/releases) CLI: unpack its portable ZIP and set `SBX` to the full path of its `sbx.cmd` (or put that folder on the PATH). `sbx doctor` checks the PC.
+- Not covered there: your real Task Scheduler (the sandbox has a fresh, almost empty one, so History and the folder walk are small) and your own display scale.
+
+```
+$env:SBX = "$env:LOCALAPPDATA\sandbox-mcp-cli\sbx.cmd"
+cargo uitest-sandbox --quick
+```
+
 ## Unsafe code policy
 
 Nearly all `unsafe` here is Win32/COM FFI. Clippy enforces the rules (see `[lints]` in `Cargo.toml` and `clippy.toml`):

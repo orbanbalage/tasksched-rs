@@ -170,7 +170,7 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn stamp() -> String {
+pub fn stamp() -> String {
     // SAFETY: no arguments.
     let t = unsafe { GetLocalTime() };
     format!(
