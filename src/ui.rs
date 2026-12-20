@@ -217,6 +217,21 @@ fn folder_label(path: &str) -> &str {
     }
 }
 
+/// The app icon (resource ID 1, see assets/tasksched.rc) at the system's
+/// large or small icon size for the current DPI, or the stock application
+/// icon if the resource is missing (a build without a resource compiler).
+fn app_icon(hinst: HINSTANCE, size: _LI_METRIC) -> HICON {
+    const APP_ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1)); // MAKEINTRESOURCEW(1)
+    // SAFETY: `hinst` is this module's handle and APP_ICON is an integer
+    // resource ID, which LoadIconMetric and LoadIconW accept in place of a
+    // string pointer and never dereference. IDI_APPLICATION is a stock ID.
+    unsafe {
+        LoadIconMetric(Some(hinst), APP_ICON, size)
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    }
+}
+
 pub fn run(start: Instant) {
     // SAFETY: One-time window setup on the UI thread. Every struct passed by
     // pointer (`icc`, `wc`, `msg`, the cue banner text) is a local that
@@ -237,7 +252,8 @@ pub fn run(start: Instant) {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: app_icon(hinst.into(), LIM_LARGE),
+            hIconSm: app_icon(hinst.into(), LIM_SMALL),
             lpszClassName: class,
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as _),
             ..Default::default()

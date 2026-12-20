@@ -27,6 +27,8 @@ Requires Windows 10 or 11.
 
 You get `target\release\tasksched.exe` (the window) and `target\release\tasksched-bench.exe` (headless timings).
 
+The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py` ("rs" set in Alfa Slab One, SIL OFL, in `assets/fonts/`), and `build.rs` embeds it with the Windows SDK's `rc.exe`.
+
 ## Measure (please send me the results)
 
 Run these from an **administrator** terminal, so all tasks and the full history are visible. Make sure History is enabled (in taskschd.msc: Action > Enable All Tasks History) and has been on for a while.
@@ -76,12 +78,22 @@ cargo uitest --only=create    # just the steps whose name contains "create"
 `cargo uitest-sandbox` runs the same test inside a fresh Windows Sandbox, so its mouse and keyboard input stays in there and you can keep using the PC. It builds both exes, starts a sandbox with no network, copies the exes in, runs the test, copies the report back to `target\uitest\sandbox-<date-time>\` and always destroys the sandbox. `--quick` and `--only=` work as above.
 
 - Needs Windows 11 Pro, Enterprise or Education 24H2 or later with Windows Sandbox turned on, and the [sandbox-mcp](https://github.com/shanselman/sandbox-mcp/releases) CLI: unpack its portable ZIP and set `SBX` to the full path of its `sbx.cmd` (or put that folder on the PATH). `sbx doctor` checks the PC.
-- Not covered there: your real Task Scheduler (the sandbox has a fresh, almost empty one, so History and the folder walk are small) and your own display scale.
+- Not covered there: your own tasks and their History (the sandbox has a fresh Task Scheduler with only Windows' own tasks) and your own display scale (the sandbox runs at 100 %).
 
 ```
-$env:SBX = "$env:LOCALAPPDATA\sandbox-mcp-cli\sbx.cmd"
+$env:SBX = "C:\path\to\sandbox-mcp\sbx.cmd"   # where you unpacked the ZIP
 cargo uitest-sandbox --quick
 ```
+
+## Icon test
+
+`tests/icon_ui.rs` checks the app icon the way Windows shows it: inside `tasksched.exe`, as Explorer draws it at every view size (Small to Extra large, at 100 to 200 % display scale), and on the running window's title bar and taskbar. It is not part of a normal `cargo test`. Run it after a build:
+
+```
+cargo test --release --test icon_ui -- --ignored --nocapture
+```
+
+It starts the app for a few seconds but never clicks. Every image it checked is saved under `target\tmp\icon_ui\`.
 
 ## Unsafe code policy
 
