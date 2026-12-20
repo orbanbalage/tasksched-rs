@@ -2,16 +2,18 @@
 # Original artwork: a wall clock with a silver bezel, a Rust-orange quarter
 # (the scheduled span) and an "RS" mark. Nothing is copied from Windows icons.
 # Usage: python3 assets/make_icon.py assets/tasksched
-# Needs the Inter ExtraBold font; set FONT below if it lives elsewhere.
+# The RS uses Alfa Slab One (SIL OFL 1.1, assets/fonts/), the Rust website's
+# display face, in Rust orange #D34516.
 import math
+import os
 import sys
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-FONT = "/usr/share/fonts/opentype/inter/Inter-ExtraBold.otf"
+FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "AlfaSlabOne-Regular.ttf")
 S = 1024  # supersampled canvas
 INK = (34, 48, 62, 255)
-RUST = (206, 66, 43)
+RUST = (211, 69, 22)  # #D34516
 
 
 def disc(r, cx=S / 2, cy=S / 2):
@@ -53,7 +55,7 @@ def render(size):
     # the scheduled quarter, 12 to 3, in Rust orange
     w = Image.new("L", (S, S), 0)
     ImageDraw.Draw(w).pieslice([S / 2 - R_face, S / 2 - R_face, S / 2 + R_face, S / 2 + R_face], -90, 0, fill=255)
-    wedge = gradient((240, 120, 70, 255), (206, 66, 43, 255), 45)
+    wedge = gradient((226, 104, 60, 255), RUST + (255,), 45)
     im.paste(Image.blend(im, wedge, 0.80 if not small else 0.92), mask=w)
 
     c = S / 2
@@ -78,7 +80,7 @@ def render(size):
 
     # "RS" on the lower face
     if size >= 32:
-        f = ImageFont.truetype(FONT, int(R_face * (0.42 if size >= 48 else 0.55)))
+        f = ImageFont.truetype(FONT, int(R_face * (0.44 if size >= 48 else 0.58)))
         d.text((c, c + R_face * 0.43), "RS", font=f, fill=RUST + (255,), anchor="mm")
 
     # hands at 3 o'clock: minute to 12, hour to 3
