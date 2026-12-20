@@ -21,7 +21,9 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -162,6 +164,42 @@ fn list_selection(lv: HWND) -> Option<usize> {
     }
     .0;
     (i >= 0).then_some(i as usize)
+}
+
+/// The single column fills the list's width (no empty header section on the
+/// right, whether or not a scroll bar shows).
+fn fit_column(lv: HWND) {
+    // SAFETY: LVM_SETCOLUMNWIDTH carries only integers.
+    unsafe {
+        SendMessageW(
+            lv,
+            LVM_SETCOLUMNWIDTH,
+            Some(WPARAM(0)),
+            Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)),
+        );
+    }
+}
+
+/// Delete (and, for actions, Update selected) only work on a selected row,
+/// so they are greyed out without one. Uses no dialog state, because list
+/// notifications can arrive while that state is borrowed.
+fn update_list_buttons(lv: HWND) {
+    // SAFETY: plain window queries and EnableWindow on our own controls; a
+    // missing button gives a null handle that EnableWindow just rejects.
+    unsafe {
+        let on = list_selection(lv).is_some();
+        let page = GetParent(lv).unwrap_or_default();
+        let ids: &[u16] = match GetDlgCtrlID(lv) as u16 {
+            ID_TRIG_LIST => &[ID_TRIG_DELETE],
+            ID_ACT_LIST => &[ID_ACT_DELETE, ID_ACT_UPDATE],
+            _ => &[],
+        };
+        for &id in ids {
+            if let Ok(b) = GetDlgItem(Some(page), i32::from(id)) {
+                let _ = EnableWindow(b, on);
+            }
+        }
+    }
 }
 
 fn fill_list(lv: HWND, items: &[String]) {
@@ -810,6 +848,10 @@ fn refresh_lists() {
     };
     fill_list(tl, &trig);
     fill_list(al, &acts);
+    for lv in [tl, al] {
+        fit_column(lv);
+        update_list_buttons(lv);
+    }
 }
 
 fn selected_kind() -> TriggerKind {
@@ -1102,6 +1144,33 @@ pub fn on_saved(result: &Result<String, String>) {
 
 /// Esc pressed anywhere in the dialog: close it, unless a drop-down list is
 /// open (then Esc just closes the list). Returns whether it was handled.
+/// Tab and Shift+Tab move out of the multi-line Description box like out of
+/// any other field (a multi-line edit would otherwise keep the focus and
+/// trap keyboard users). Ctrl+Tab still types a tab character.
+pub fn handle_tab(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_TAB.0) {
+        return false;
+    }
+    let Some((dlg, desc)) = with_dlg(|d| (d.hwnd, d.description)) else {
+        return false;
+    };
+    if msg.hwnd != desc {
+        return false;
+    }
+    // SAFETY: plain key-state and window queries, and SetFocus on a control
+    // of our own dialog.
+    unsafe {
+        if GetKeyState(i32::from(VK_CONTROL.0)) < 0 {
+            return false;
+        }
+        let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+        if let Ok(next) = GetNextDlgTabItem(dlg, Some(desc), back) {
+            let _ = SetFocus(Some(next));
+        }
+    }
+    true
+}
+
 pub fn handle_escape(msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_ESCAPE.0) {
         return false;
@@ -1241,7 +1310,9 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         if (nm.uNewState & LVIS_SELECTED.0) != 0 {
                             on_action_selected();
                         }
+                        update_list_buttons(hdr.hwndFrom);
                     }
+                    (ID_TRIG_LIST, LVN_ITEMCHANGED) => update_list_buttons(hdr.hwndFrom),
                     _ => {}
                 }
                 LRESULT(0)
