@@ -381,22 +381,36 @@ fn header_findings(lv: &Win, m: &Measure, pad: i32) -> Vec<Finding> {
 
 fn status_findings(sb: &Win, m: &Measure) -> Vec<Finding> {
     let mut out = Vec::new();
-    let Some(len) = win::send(sb.hwnd, SB_GETTEXTLENGTHW, 0, 0) else {
-        return out;
-    };
-    let len = (len & 0xFFFF) as usize;
-    let Some(r) = Remote::new(win::pid_of(sb.hwnd), (len + 1) * 2 + 16) else {
-        return out;
-    };
-    let _ = win::send(sb.hwnd, SB_GETTEXTW, 0, r.addr(0));
-    let text = r.read_wide(0, len + 1);
-    let (tw, _) = m.extent(&text);
-    let width = sb.rect.right - sb.rect.left - 30;
-    if tw > width {
-        out.push(Finding {
-            check: "text cut off",
-            detail: format!("status bar text needs {tw} px, has {width} px: \"{text}\""),
-        });
+    let parts = win::send(sb.hwnd, SB_GETPARTS, 0, 0)
+        .unwrap_or(1)
+        .clamp(1, 16) as usize;
+    for part in 0..parts {
+        let Some(len) = win::send(sb.hwnd, SB_GETTEXTLENGTHW, part, 0) else {
+            continue;
+        };
+        let len = (len & 0xFFFF) as usize;
+        let Some(r) = Remote::new(win::pid_of(sb.hwnd), (len + 1) * 2 + 32) else {
+            continue;
+        };
+        let _ = win::send(sb.hwnd, SB_GETTEXTW, part, r.addr(0));
+        let text = r.read_wide(0, len + 1);
+        let _ = win::send(sb.hwnd, SB_GETRECT, part, r.addr(0));
+        let rc: RECT = r.read(0);
+        let (tw, _) = m.extent(&text);
+        // Parts draw their text inset by a few pixels on each side; the last
+        // part also gives way to the size grip.
+        let mut width = rc.right - rc.left - 6;
+        if part + 1 == parts {
+            width = width.min(sb.rect.right - sb.rect.left - rc.left - 24);
+        }
+        if tw > width {
+            out.push(Finding {
+                check: "text cut off",
+                detail: format!(
+                    "status bar part {part} text needs {tw} px, has {width} px: \"{text}\""
+                ),
+            });
+        }
     }
     out
 }
