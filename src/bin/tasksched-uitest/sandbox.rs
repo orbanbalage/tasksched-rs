@@ -146,6 +146,7 @@ pub fn main(stamp: &str) -> ExitCode {
         "& '{GUEST_BIN}\\tasksched-uitest.exe' {}; exit $LASTEXITCODE",
         pass.join(" ")
     );
+    println!("Running the test in the sandbox; its log shows when it ends (quick 2 min, full 4).");
     let timeout = RUN_TIMEOUT_SECS.to_string();
     let (run_code, _) = sbx(&sbx_exe, &["exec", "--timeout", &timeout, &command]);
 
@@ -157,7 +158,19 @@ pub fn main(stamp: &str) -> ExitCode {
         .next_back();
     match (pull_code, from) {
         (0, Some(from)) => match copy_dir(&from, &host_out) {
-            Ok(n) => println!("\n{n} files copied to {}", host_out.display()),
+            Ok(n) => {
+                println!("\n{n} files copied to {}", host_out.display());
+                // The test writes into a <time> folder of its own.
+                let reports = std::fs::read_dir(&host_out)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path().join("report.md"))
+                    .filter(|p| p.is_file());
+                for r in reports {
+                    println!("Report: {}", r.display());
+                }
+            }
             Err(e) => eprintln!("can't copy the report from {}: {e}", from.display()),
         },
         _ => eprintln!("could not copy the report out of the sandbox"),

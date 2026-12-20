@@ -232,7 +232,11 @@ fn run_all(cx: &mut Ctx) {
         }
         cx.rec.say(&format!("== {name}"));
         if let Err(e) = step(cx) {
-            cx.rec.finding(name, "step failed", &e, None);
+            // The whole screen, so a failure is visible afterwards (also
+            // from a sandbox run, where nobody watched it).
+            let shot = win::capture(win::screen_rect())
+                .and_then(|s| cx.rec.save(&format!("failed-{name}"), &s));
+            cx.rec.finding(name, "step failed", &e, shot.as_deref());
             recover(cx);
         }
         if win::wait_for(secs(1), || {
