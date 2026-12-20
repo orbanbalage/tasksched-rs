@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, GetDC, GetTextExtentPoint32W, HBRUSH, HFONT,
-    InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC,
-    SelectObject, UpdateWindow,
+    COLOR_BTNFACE, CreateFontIndirectW, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HBRUSH,
+    HFONT, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject,
+    UpdateWindow,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -259,6 +260,7 @@ pub fn run(start: Instant) {
         )
         .expect("CreateWindowExW failed");
 
+        fit_on_screen(hwnd);
         let scale = GetDpiForWindow(hwnd).max(96) as i32;
         let px = |v: i32| v * scale / 96;
         let font = ui_font();
@@ -720,6 +722,34 @@ fn make_list(parent: HWND, id: usize, cols: &[(&str, i32)]) -> HWND {
     }
 }
 
+/// Shrinks and moves the new (still hidden) window so it fits in the work
+/// area of its monitor: the fixed 1400x850 start size ran under the taskbar
+/// and off small screens (seen in cargo uitest-sandbox).
+fn fit_on_screen(hwnd: HWND) {
+    // SAFETY: plain queries on our own window; `wr` and `mi` are writable
+    // locals with their sizes set where needed.
+    unsafe {
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(hwnd, &raw mut wr);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &raw mut mi).as_bool() {
+            return;
+        }
+        let work = mi.rcWork;
+        let w = (wr.right - wr.left).min(work.right - work.left);
+        let h = (wr.bottom - wr.top).min(work.bottom - work.top);
+        let x = wr.left.clamp(work.left, work.right - w);
+        let y = wr.top.clamp(work.top, work.bottom - h);
+        if (x, y, w, h) != (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top) {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
 fn layout(hwnd: HWND) {
     let Some((tree, tasks_lv, label, filter, hist_lv, status, split_x)) = with_state(|s| {
         (
@@ -989,7 +1019,13 @@ fn selected_path() -> Option<String> {
     if i < 0 {
         return None;
     }
-    with_state(|s| s.visible.get(i as usize).map(|&r| s.rows[r].path.clone())).flatten()
+    with_state(|s| {
+        s.visible
+            .get(i as usize)
+            .and_then(|&r| s.rows.get(r))
+            .map(|row| row.path.clone())
+    })
+    .flatten()
 }
 
 fn select_task_row(lv: HWND, index: Option<usize>) {
@@ -1265,6 +1301,9 @@ fn on_tasks(msg: TasksMsg) {
 }
 
 fn on_action(msg: ActionMsg) {
+    // Read the selection before the rows change: `visible` holds indexes
+    // into `rows` until rebuild_visible, so a removed row leaves it stale.
+    let keep = selected_path().or(Some(msg.path.clone()));
     let failed = with_state(|s| {
         let idx = s.rows.iter().position(|r| r.path == msg.path);
         match (&msg.result, idx) {
@@ -1291,7 +1330,6 @@ fn on_action(msg: ActionMsg) {
         }
     })
     .flatten();
-    let keep = selected_path().or(Some(msg.path.clone()));
     rebuild_visible(keep);
     refresh_status();
     if let Some((lv, err)) = failed {
@@ -1651,12 +1689,12 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                     ID_TASKS => s
                         .visible
                         .get(row)
-                        .and_then(|&r| s.cells[r].get(col))
+                        .and_then(|&r| s.cells.get(r)?.get(col))
                         .map(|v| v.as_ptr()),
                     _ => s
                         .hist_visible
                         .get(row)
-                        .and_then(|&r| s.hist[r].cols.get(col))
+                        .and_then(|&r| s.hist.get(r)?.cols.get(col))
                         .map(|v| v.as_ptr()),
                 })
                 .flatten();
@@ -1680,7 +1718,8 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 let path = with_state(|s| {
                     s.visible
                         .get(nm.iItem as usize)
-                        .map(|&r| s.rows[r].path.clone())
+                        .and_then(|&r| s.rows.get(r))
+                        .map(|row| row.path.clone())
                 })
                 .flatten();
                 if path.is_some() {
