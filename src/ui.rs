@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, HBRUSH, HFONT, InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_INVALIDATE, RedrawWindow, UpdateWindow,
+    COLOR_BTNFACE, CreateFontIndirectW, GetDC, GetTextExtentPoint32W, HBRUSH, HFONT,
+    InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC,
+    SelectObject, UpdateWindow,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -343,7 +344,7 @@ pub fn run(start: Instant) {
             WINDOW_EX_STYLE::default(),
             STATUSCLASSNAMEW,
             PCWSTR::null(),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SBARS_SIZEGRIP),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SBARS_SIZEGRIP | SBARS_TOOLTIPS),
             0,
             0,
             0,
@@ -424,7 +425,7 @@ pub fn run(start: Instant) {
         while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
             if let Some(d) = dialog::current() {
                 // One Esc closes the dialog from any tab or control.
-                if dialog::handle_escape(&msg) {
+                if dialog::handle_escape(&msg) || dialog::handle_tab(&msg) {
                     continue;
                 }
                 // Tab and Enter inside the Create/Properties dialog.
@@ -741,7 +742,9 @@ fn layout(hwnd: HWND) {
         let px = |v: i32| v * scale / 96;
         let h = (rc.bottom - (src.bottom - src.top)).max(0);
         let gap = px(4);
-        let x = split_x.min(rc.right / 2);
+        // The tree never takes more than a third, so the lists stay usable
+        // in a small window.
+        let x = split_x.min(rc.right / 3);
         let w = (rc.right - x - gap).max(0);
         let _ = MoveWindow(tree, 0, 0, x, h, true);
         let tasks_h = h * 45 / 100;
@@ -753,6 +756,8 @@ fn layout(hwnd: HWND) {
         let _ = MoveWindow(filter, x + gap + lw, fy, (w - lw).max(0), fh, true);
         let hy = fy + fh + gap;
         let _ = MoveWindow(hist_lv, x + gap, hy, w, (h - hy).max(0), true);
+        fill_last_column(tasks_lv);
+        fill_last_column(hist_lv);
         // Moving a pane keeps the bits Windows thinks are still valid; after
         // maximize/restore some of those were old paint (seen by cargo
         // uitest). Repaint every pane in full.
@@ -763,21 +768,127 @@ fn layout(hwnd: HWND) {
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
     }
+    refresh_status();
+}
+
+/// Stretches or shrinks a list's last column to end exactly at the list's
+/// right edge, so there is no horizontal scroll bar with a few pixels to
+/// scroll and no empty header section. If that would leave the last column
+/// narrower than 120 px (at 96 DPI), it keeps its width and the list
+/// scrolls instead. Called after layout and whenever the row count changes
+/// (a vertical scroll bar coming or going changes the room).
+fn fill_last_column(lv: HWND) {
+    // SAFETY: integer-only ListView/header messages on our own list, and
+    // `rc` is a writable local.
+    unsafe {
+        let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as _);
+        let n = SendMessageW(header, HDM_GETITEMCOUNT, None, None).0;
+        if n <= 0 {
+            return;
+        }
+        let last = (n - 1) as usize;
+        let others: i32 = (0..last)
+            .map(|i| SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None).0 as i32)
+            .sum();
+        let mut rc = RECT::default();
+        let _ = GetClientRect(lv, &raw mut rc);
+        let room = rc.right - others;
+        let min = 120 * GetDpiForWindow(lv).max(96) as i32 / 96;
+        let now = SendMessageW(lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(last)), None).0 as i32;
+        if room >= min && room != now {
+            SendMessageW(
+                lv,
+                LVM_SETCOLUMNWIDTH,
+                Some(WPARAM(last)),
+                Some(LPARAM(room as isize)),
+            );
+        }
+    }
 }
 
 fn refresh_status() {
-    let Some((status, text)) = with_state(|s| {
-        (
-            s.status,
-            format!("{}    |    {}", s.tasks_status, s.hist_status),
-        )
-    }) else {
+    let Some((status, tasks_text, hist_text)) =
+        with_state(|s| (s.status, s.tasks_status.clone(), s.hist_status.clone()))
+    else {
         return;
     };
-    let w = wide(&text);
-    // SAFETY: `w` is a NUL-terminated UTF-16 buffer that outlives the call.
+    // Two parts, tasks and History. When the window is too narrow for the
+    // whole line, each part ends in "…" and its tooltip shows the full text.
+    // SAFETY: `status` is our status bar; every buffer passed to it is a
+    // local that outlives the synchronous SendMessageW reading it, and the
+    // DC is released before returning.
     unsafe {
-        let _ = SetWindowTextW(status, PCWSTR(w.as_ptr()));
+        let mut rc = RECT::default();
+        let _ = GetClientRect(status, &raw mut rc);
+        let px = |v: i32| v * GetDpiForWindow(status).max(96) as i32 / 96;
+        let avail = (rc.right - px(24)).max(0); // leave the size grip free
+        let pad = px(12);
+        let dc = GetDC(Some(status));
+        let font = HFONT(SendMessageW(status, WM_GETFONT, None, None).0 as _);
+        let old = SelectObject(dc, font.into());
+        let width = |t: &[u16]| {
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, t, &raw mut sz);
+            sz.cx
+        };
+        let tasks_w: Vec<u16> = tasks_text.encode_utf16().collect();
+        let hist_w: Vec<u16> = hist_text.encode_utf16().collect();
+        let (tw, hw) = (width(&tasks_w) + pad, width(&hist_w) + pad);
+        let first = if tw + hw <= avail {
+            tw
+        } else {
+            // Share the shortfall: neither part gets less than half unless
+            // the other one needs less than its half.
+            tw.min((avail / 2).max(avail - hw))
+        };
+        let fit = |t: &[u16], room: i32| -> Vec<u16> {
+            if width(t) <= room {
+                return t.to_vec();
+            }
+            let dots = [0x2026u16];
+            let mut n = t.len();
+            while n > 0 {
+                n -= 1;
+                let mut v = t[..n].to_vec();
+                v.extend_from_slice(&dots);
+                if width(&v) <= room {
+                    return v;
+                }
+            }
+            Vec::new()
+        };
+        let parts = [
+            (fit(&tasks_w, first - pad), &tasks_w),
+            (fit(&hist_w, avail - first - pad), &hist_w),
+        ];
+        SelectObject(dc, old);
+        ReleaseDC(Some(status), dc);
+
+        let edges = [first, -1];
+        SendMessageW(
+            status,
+            SB_SETPARTS,
+            Some(WPARAM(edges.len())),
+            Some(LPARAM(edges.as_ptr() as isize)),
+        );
+        for (i, (shown, full)) in parts.iter().enumerate() {
+            let mut shown = shown.to_vec();
+            shown.push(0);
+            let mut full = full.to_vec();
+            full.push(0);
+            SendMessageW(
+                status,
+                SB_SETTEXTW,
+                Some(WPARAM(i)),
+                Some(LPARAM(shown.as_ptr() as isize)),
+            );
+            SendMessageW(
+                status,
+                SB_SETTIPTEXTW,
+                Some(WPARAM(i)),
+                Some(LPARAM(full.as_ptr() as isize)),
+            );
+        }
     }
 }
 
@@ -864,6 +975,7 @@ fn rebuild_visible(keep: Option<String>) {
         );
         let _ = InvalidateRect(Some(lv), None, false);
     }
+    fill_last_column(lv);
     // Only touch the selection when it moved, so a background refresh never
     // scrolls the list away from where the user is looking.
     let unchanged = match sel {
@@ -978,6 +1090,7 @@ fn request_history(path: Option<String>) {
     unsafe {
         SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)));
     }
+    fill_last_column(lv);
     refresh_status();
 }
 
@@ -1010,6 +1123,7 @@ fn apply_hist_filter() {
         SendMessageW(lv, LVM_SETITEMCOUNT, Some(WPARAM(n)), Some(LPARAM(0)));
         let _ = InvalidateRect(Some(lv), None, false);
     }
+    fill_last_column(lv);
     refresh_status();
 }
 
@@ -1235,6 +1349,7 @@ fn on_hist_newer(msg: HistMsg) {
             }
             let _ = InvalidateRect(Some(lv), None, false);
         }
+        fill_last_column(lv);
     }
     refresh_status();
 }
