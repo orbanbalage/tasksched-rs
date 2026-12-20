@@ -344,7 +344,10 @@ pub fn run(start: Instant) {
             WINDOW_EX_STYLE::default(),
             STATUSCLASSNAMEW,
             PCWSTR::null(),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SBARS_SIZEGRIP | SBARS_TOOLTIPS),
+            // No SBARS_TOOLTIPS: it only shows a tip for text the bar itself
+            // cuts off, and we shorten the text with "…" first. Our own
+            // tooltip (`make_status_tip`) shows the full text instead.
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SBARS_SIZEGRIP),
             0,
             0,
             0,
@@ -365,6 +368,7 @@ pub fn run(start: Instant) {
                 );
             }
         }
+        make_status_tip(hwnd, status, hinst.into());
 
         let (cmd_tx, cmd_rx) = channel();
         let (hist_tx, hist_rx) = channel();
@@ -806,6 +810,55 @@ fn fill_last_column(lv: HWND) {
     }
 }
 
+/// The tooltip of the status bar parts (see `refresh_status`).
+static STATUS_TIP: AtomicIsize = AtomicIsize::new(0);
+
+/// Creates the tooltip that shows a status bar part's full text, with one
+/// tool per part; `refresh_status` sets their rectangles and text.
+fn make_status_tip(owner: HWND, status: HWND, hinst: HINSTANCE) {
+    // SAFETY: creates a tooltip owned by our window; each TTTOOLINFOW is a
+    // local that outlives the synchronous SendMessageW reading it, and the
+    // empty text buffer is copied by the tooltip.
+    unsafe {
+        let Ok(tip) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WS_POPUP | WINDOW_STYLE(TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+        let wide_px = 600 * GetDpiForWindow(owner).max(96) as isize / 96;
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(wide_px)));
+        let mut none = [0u16];
+        for i in 0..2 {
+            let ti = TTTOOLINFOW {
+                cbSize: size_of::<TTTOOLINFOW>() as u32,
+                uFlags: TTF_SUBCLASS,
+                hwnd: status,
+                uId: i,
+                lpszText: PWSTR(none.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                tip,
+                TTM_ADDTOOLW,
+                None,
+                Some(LPARAM((&raw const ti) as isize)),
+            );
+        }
+        STATUS_TIP.store(tip.0 as isize, Ordering::Relaxed);
+    }
+}
+
 fn refresh_status() {
     let Some((status, tasks_text, hist_text)) =
         with_state(|s| (s.status, s.tasks_status.clone(), s.hist_status.clone()))
@@ -882,12 +935,41 @@ fn refresh_status() {
                 Some(WPARAM(i)),
                 Some(LPARAM(shown.as_ptr() as isize)),
             );
-            SendMessageW(
-                status,
-                SB_SETTIPTEXTW,
-                Some(WPARAM(i)),
-                Some(LPARAM(full.as_ptr() as isize)),
-            );
+            // The part's tooltip: its full text when "…" cut it, else none
+            // (a tool with empty text shows nothing).
+            let tip = HWND(STATUS_TIP.load(Ordering::Relaxed) as *mut _);
+            if !tip.is_invalid() {
+                let mut ti = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    hwnd: status,
+                    uId: i,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    status,
+                    SB_GETRECT,
+                    Some(WPARAM(i)),
+                    Some(LPARAM((&raw mut ti.rect) as isize)),
+                );
+                SendMessageW(
+                    tip,
+                    TTM_NEWTOOLRECTW,
+                    None,
+                    Some(LPARAM((&raw const ti) as isize)),
+                );
+                let mut none = [0u16];
+                ti.lpszText = if shown == full {
+                    PWSTR(none.as_mut_ptr())
+                } else {
+                    PWSTR(full.as_mut_ptr())
+                };
+                SendMessageW(
+                    tip,
+                    TTM_UPDATETIPTEXTW,
+                    None,
+                    Some(LPARAM((&raw const ti) as isize)),
+                );
+            }
         }
     }
 }
