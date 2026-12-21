@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject,
     UpdateWindow,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
@@ -32,6 +32,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_F5, VK_RETURN,
 };
+use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -1793,6 +1794,7 @@ fn pick_xml(hwnd: HWND, save_as: Option<&str>) -> Option<PathBuf> {
     }
     let filter = wide("XML files (*.xml)\0*.xml\0All files (*.*)\0*.*\0");
     let ext = wide("xml");
+    let start_dir = documents_dir();
     let title = wide(if save_as.is_some() {
         "Export Task"
     } else {
@@ -1805,6 +1807,12 @@ fn pick_xml(hwnd: HWND, save_as: Option<&str>) -> Option<PathBuf> {
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
         lpstrDefExt: PCWSTR(ext.as_ptr()),
+        // Windows prefers the folder last used in this dialog; this is only
+        // the first-time default (otherwise Save As starts in the current
+        // directory, often System32).
+        lpstrInitialDir: start_dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_PATHMUSTEXIST
             | if save_as.is_some() {
@@ -1814,7 +1822,7 @@ fn pick_xml(hwnd: HWND, save_as: Option<&str>) -> Option<PathBuf> {
             },
         ..Default::default()
     };
-    // SAFETY: `ofn` points at `file`, `filter`, `ext` and `title`, locals that
+    // SAFETY: `ofn` points at `file`, `filter`, `ext`, `start_dir` and `title`, locals that
     // outlive this modal call; `filter` ends in a double NUL and nMaxFile is
     // `file`'s length, so the dialog can't write past it.
     let ok = unsafe {
@@ -1829,6 +1837,19 @@ fn pick_xml(hwnd: HWND, save_as: Option<&str>) -> Option<PathBuf> {
     }
     let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
     Some(PathBuf::from(String::from_utf16_lossy(&file[..n])))
+}
+
+/// The user's Documents folder, NUL-terminated UTF-16.
+fn documents_dir() -> Option<Vec<u16>> {
+    // SAFETY: the GUID is a static; on success Windows hands us a
+    // NUL-terminated string that we copy and then free exactly once with
+    // CoTaskMemFree, as the API requires.
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast_const().cast()));
+        s.map(|s| wide(&s))
+    }
 }
 
 fn reload() {
