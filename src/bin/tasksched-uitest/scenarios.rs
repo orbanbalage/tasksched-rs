@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app;
-use crate::fixture::{self, CREATED, Fixture, TASK};
+use crate::fixture::{self, CREATED, Fixture, IMPORTED, TASK};
 use crate::record::{Rec, diff_masked};
 use crate::win::{self, Shot, Win};
 
@@ -208,7 +208,7 @@ fn attach(rec: Rec, fx: Fixture, pid: u32, main: HWND, quick: bool) -> Ctx {
 
 fn run_all(cx: &mut Ctx) {
     type Step = fn(&mut Ctx) -> Res;
-    let steps: [(&str, Step); 10] = [
+    let steps: [(&str, Step); 11] = [
         ("main window", main_window),
         ("resizing", resizing),
         ("menus", menus),
@@ -217,6 +217,7 @@ fn run_all(cx: &mut Ctx) {
         ("task actions", task_actions),
         ("Create Task dialog", create_dialog),
         ("Properties dialog", properties_dialog),
+        ("XML export and import", xml_export_import),
         ("delete through the UI", delete_created),
         ("exit", exit_app),
     ];
@@ -1344,8 +1345,158 @@ fn properties_dialog(cx: &mut Ctx) -> Res {
     Ok(())
 }
 
+/// Types `file` into the standard Open / Save As dialog that `menu_item` of
+/// the Action menu opens, and presses Enter.
+fn file_dialog(cx: &mut Ctx, menu_item: char, state: &str, file: &std::path::Path) -> Res {
+    cx.menu_command('A', menu_item)?;
+    let fd = need(
+        cx.wait_window(DIALOG_CLASS, 10),
+        &format!("{state}: no file dialog opened"),
+    )?;
+    // The shell dialog fills in its folder view a moment later.
+    win::sleep(1000);
+    cx.rec.snap_rect(state, win::rect_of(fd));
+    win::activate(fd);
+    // The focus starts in "File name"; Alt+N puts it there in any case.
+    win::key_with(&[VK_MENU], vk('N'));
+    win::key_with(&[VK_CONTROL], vk('A'));
+    win::type_text(&file.display().to_string());
+    win::key(VK_RETURN);
+    if !cx.wait_gone(fd, 5) {
+        win::activate(fd);
+        win::key(VK_ESCAPE);
+        return Err(format!(
+            "{state}: the file dialog did not take the file name"
+        ));
+    }
+    Ok(())
+}
+
+/// Action > Export… writes the test task to a file, Action > Import Task…
+/// reads it back as a new task named after the file, and a file that isn't
+/// a task gives an error instead of a dialog.
+fn xml_export_import(cx: &mut Ctx) -> Res {
+    let dir = std::env::temp_dir().join("tasksched-uitest");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("temp folder: {e}"))?;
+    let file = dir.join(format!("{IMPORTED}.xml"));
+    let _ = std::fs::remove_file(&file);
+
+    cx.select_test_folder()?;
+    cx.select_own(TASK)?;
+    file_dialog(cx, 'X', "export-save-dialog", &file)?;
+    let exported = win::wait_for(secs(8), || {
+        cx.status_text().contains("Exported").then_some(())
+    });
+    if exported.is_none() {
+        cx.rec.finding(
+            "export",
+            "action",
+            &format!("no \"Exported\" in the status bar: {}", cx.status_text()),
+            None,
+        );
+    }
+    let bytes = std::fs::read(&file).map_err(|e| format!("the exported file: {e}"))?;
+    if !bytes.starts_with(&[0xFF, 0xFE]) {
+        cx.rec.finding(
+            "export",
+            "file",
+            "the exported file is not UTF-16 LE with a byte-order mark",
+            None,
+        );
+    }
+    match tasksched::xml::decode(&bytes) {
+        Ok(text) if text.contains("<Task") && text.contains("cmd.exe") => {}
+        Ok(_) => cx.rec.finding(
+            "export",
+            "file",
+            "the exported file doesn't hold the test task",
+            None,
+        ),
+        Err(e) => cx
+            .rec
+            .finding("export", "file", &format!("unreadable export: {e}"), None),
+    }
+    cx.check_main("after-export", true);
+
+    // Import it: the Create Task dialog opens with the file's name.
+    file_dialog(cx, 'I', "import-open-dialog", &file)?;
+    let d = find_dialog(cx, "import")?;
+    let title = win::text_of(d.hwnd);
+    let name_box = need(of_class(d.page(0)?, "Edit").first().copied(), "no name box")?;
+    let name = win::text_of(name_box);
+    d.check(cx, "opened", true);
+    if name != IMPORTED || title != "Create Task" {
+        win::activate(d.hwnd);
+        win::key(VK_ESCAPE);
+        return Err(format!(
+            "Import opened \"{title}\" with the name \"{name}\", expected Create Task / {IMPORTED}"
+        ));
+    }
+    d.show(cx, 2);
+    d.check(cx, "actions", false);
+    press_dialog_button(&d, 1)?;
+    if !cx.wait_gone(d.hwnd, 10) {
+        let msg = message_box(cx, "import-error").unwrap_or_default();
+        win::activate(d.hwnd);
+        win::key(VK_ESCAPE);
+        return Err(format!("Create did not close the imported task: {msg}"));
+    }
+    if win::wait_for(secs(10), || cx.fx.exists(IMPORTED).then_some(())).is_none() {
+        cx.rec.finding(
+            "import",
+            "action",
+            "the imported task is not in the Task Scheduler",
+            None,
+        );
+    }
+    cx.front();
+    win::key(VK_F5);
+    if win::wait_for(secs(10), || app::list_find(cx.tasks, IMPORTED)).is_none() {
+        cx.rec.finding(
+            "import",
+            "action",
+            "the imported task doesn't appear in the list",
+            None,
+        );
+    }
+    cx.check_main("after-import", true);
+
+    // A file that isn't a task: an error box, no dialog, nothing registered.
+    let bad = dir.join("not a task.xml");
+    std::fs::write(&bad, b"this is not XML").map_err(|e| format!("temp file: {e}"))?;
+    file_dialog(cx, 'I', "import-bad-open-dialog", &bad)?;
+    match message_box(cx, "import-bad-message") {
+        Some(t) if t.contains("import") => cx.rec.say(&format!("Importing a bad file says: {t}")),
+        Some(t) => cx.rec.finding(
+            "import",
+            "action",
+            &format!("unexpected message for a bad file: {t}"),
+            None,
+        ),
+        None => cx.rec.finding(
+            "import",
+            "action",
+            "importing a file that isn't a task showed no error",
+            None,
+        ),
+    }
+    if let Some(h) = cx.wait_window(DLG_CLASS, 1) {
+        cx.rec.finding(
+            "import",
+            "action",
+            "a bad file still opened the Create Task dialog",
+            None,
+        );
+        win::activate(h);
+        win::key(VK_ESCAPE);
+    }
+    let _ = std::fs::remove_file(&bad);
+    let _ = std::fs::remove_file(&file);
+    Ok(())
+}
+
 fn delete_created(cx: &mut Ctx) -> Res {
-    for name in [CREATED, TASK] {
+    for name in [CREATED, IMPORTED, TASK] {
         if app::list_find(cx.tasks, name).is_none() {
             continue;
         }
