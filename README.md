@@ -5,8 +5,8 @@
   <img src="docs/images/header-light.svg" width="520" alt="tasksched-rs">
 </picture>
 
-**The Windows Task Scheduler, without the freezes.**<br>
-A native front end for the tasks already on your PC, written in Rust. Open any task's History and keep clicking.
+**The Windows Task Scheduler, without the wait.**<br>
+A native front end for the tasks already on your PC, written in Rust. Click a task and its History is there.
 
 [![clippy](https://github.com/orbanbalage/tasksched-rs/actions/workflows/clippy.yml/badge.svg?branch=main)](https://github.com/orbanbalage/tasksched-rs/actions/workflows/clippy.yml)
 [![Latest release](https://img.shields.io/github/v/release/orbanbalage/tasksched-rs)](https://github.com/orbanbalage/tasksched-rs/releases/latest)
@@ -20,7 +20,12 @@ A native front end for the tasks already on your PC, written in Rust. Open any t
 
 </div>
 
-@@SPEED@@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
+  <img src="docs/images/speed-light.svg" width="800" alt="Open a task's History: tasksched-rs 0.05 s, built-in Task Scheduler 3.9 s. Launch to task list: tasksched-rs 0.37 s, built-in Task Scheduler 2.3 s">
+</picture>
+
+[Measured on 30 December 2026](https://github.com/orbanbalage/tasksched-rs/actions/runs/52650628489), from outside and in the same way for both. History is timed until the first events appear. Run it on your own PC with `scripts\compare-schedulers.ps1`.
 
 ## Get it
 
@@ -64,7 +69,8 @@ wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 
 | | tasksched-rs | Built-in Task Scheduler |
 |---|:---:|:---:|
-@@ROWS@@
+| Open a task's History (4,776 events) | 0.05 s | 3.9 s |
+| Launch to task list | 0.37 s | 2.3 s |
 | Run, end, enable, disable, delete | ✅ | ✅ |
 | Create and edit tasks, XML import and export | ✅ | ✅ |
 | Filter History as you type | ✅ | ❌ |

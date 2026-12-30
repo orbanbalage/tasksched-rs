@@ -5,8 +5,6 @@ name: Readme numbers
 
 on:
   workflow_dispatch:
-  push:
-    branches: [claude/project-thread-iq741e]
   pull_request:
     paths:
       - .github/workflows/readme.yml
@@ -35,8 +33,6 @@ jobs:
 
   screenshot:
     runs-on: windows-latest
-    permissions:
-      contents: write
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -55,13 +51,3 @@ jobs:
           name: main-window
           path: target/uitest/**/*.png
           if-no-files-found: error
-      - name: TEMP commit the picture
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p docs/images
-          cp $(find target/uitest -name main-window.png | head -1) docs/images/main-window.png
-          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/images/main-window.png; git commit -m "WIP: main window picture"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}" HEAD:claude/project-thread-iq741e

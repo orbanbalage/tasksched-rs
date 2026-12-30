@@ -14,8 +14,7 @@ param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\tasksched.exe'),
     [int]$Runs = 3,
     [int]$FillSeconds = 30,
-    [int]$WatchSeconds = 60,
-    [switch]$ShowWindows
+    [int]$WatchSeconds = 60
 )
 
 $ErrorActionPreference = 'Stop'
@@ -158,7 +157,6 @@ function Measure-BuiltIn {
         $list = Wait-For 'the task list' { Find-List $main 'WindowsForms10.SysListView32' $rootTasks }
         $listMs = $sw.Elapsed.TotalMilliseconds
         Start-Sleep -Seconds 3
-        if ($ShowWindows) { Show-Windows $main }
         $probe = New-Object FreezeProbe $main
         $pick = [Diagnostics.Stopwatch]::StartNew()
         [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null
@@ -168,7 +166,6 @@ function Measure-BuiltIn {
         Wait-For 'the History' { Find-List $main 'WindowsForms10.SysListView32' 0 100 } | Out-Null
         $historyMs = $pick.Elapsed.TotalMilliseconds
         $freeze = Wait-Quiet $probe
-        if ($ShowWindows) { Show-Windows $main }
         $shown = ([Win]::Inside($main, 'WindowsForms10.SysListView32') | ForEach-Object { [Win]::Rows($_) } | Measure-Object -Maximum).Maximum
         Write-Host ('  taskschd.msc: library {0:N0} ms, list {1:N0} ms, History {2:N0} ms, longest freeze {3:N0} ms, {4} events' -f $libraryMs, $listMs, $historyMs, $freeze, $shown)
         [pscustomobject]@{ List = $listMs; History = $historyMs; Freeze = $freeze }
@@ -205,7 +202,11 @@ try {
     $rootTasks = $root.GetTasks(1).Count
     $ours = @(); $stock = @()
     for ($i = 1; $i -le $Runs; $i++) {
-        $stock += Measure-BuiltIn
+        # Now and then mmc.exe exits when it gets input while starting; such a run has no times, so repeat it.
+        for ($try = 1; ; $try++) {
+            try { $stock += Measure-BuiltIn; break }
+            catch { if ($try -eq 3) { throw }; Write-Host "  taskschd.msc: $_. Trying again." }
+        }
         $ours += Measure-Tasksched
     }
 } finally {
@@ -213,7 +214,7 @@ try {
     $root.DeleteTask("$TaskName 2", 0)
 }
 
-"Median of $Runs runs, History log with $events events:"
+"Median of $Runs runs, History log with about $events events:"
 foreach ($r in @(@('tasksched', $ours), @('taskschd.msc', $stock))) {
     '  {0}' -f $r[0]
     foreach ($m in @(@('List', 'launch to task list'), @('History', 'selecting a task to its History'), @('Freeze', 'longest freeze meanwhile'))) {
