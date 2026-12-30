@@ -55,22 +55,36 @@ fn out_file() -> PathBuf {
 }
 
 /// Runs the task and returns what `whoami` said in it, in lower case.
-fn run(svc: &ITaskService) -> String {
+///
+/// An account's very first start is slow, because Windows makes its profile
+/// first, so `wait` has to be generous where the task is expected to run.
+fn run_for(svc: &ITaskService, wait: Duration) -> String {
     let _ = std::fs::remove_file(out_file());
     apply(svc, &format!("\\{FOLDER}\\{TASK}"), Action::Run).expect("run");
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(20) {
+    while start.elapsed() < wait {
         std::thread::sleep(Duration::from_millis(250));
         if let Ok(s) = std::fs::read_to_string(out_file())
             && !s.trim().is_empty()
         {
+            println!("     ran after {:.1} s", start.elapsed().as_secs_f32());
             // Let it finish before the next save or run.
             std::thread::sleep(Duration::from_millis(500));
             let _ = std::fs::remove_file(out_file());
             return s.trim().to_lowercase();
         }
     }
-    "(did not run)".into()
+    // SAFETY: COM calls on a connected service with owned arguments.
+    let why = unsafe {
+        svc.GetFolder(&BSTR::from(format!("\\{FOLDER}")))
+            .and_then(|f| f.GetTask(&BSTR::from(TASK)))
+            .and_then(|t| Ok((t.State()?, t.LastTaskResult()?)))
+    };
+    format!("(did not run: {why:x?})")
+}
+
+fn run(svc: &ITaskService) -> String {
+    run_for(svc, Duration::from_secs(90))
 }
 
 #[test]
@@ -148,8 +162,8 @@ fn run_as() {
                 !x.contains(&password),
                 String::new(),
             );
-            let got = run(&svc);
             // Without the batch right it can't run, and then we must say so.
+            let got = run_for(&svc, Duration::from_secs(15));
             let ran = got.ends_with(&format!("\\{}", user.to_lowercase()));
             check(
                 "another user, with password",
