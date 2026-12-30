@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-  Compares tasksched with the built-in Task Scheduler (taskschd.msc): time from launch to the task list, and the
-  longest time the window stops answering while a task's History is opened.
+  Compares tasksched with the built-in Task Scheduler (taskschd.msc): time from launch to the task list, time from
+  selecting a task to its first History events, and the longest time the window stops answering meanwhile.
 .DESCRIPTION
   Run it as administrator, after `cargo build --release`.
-  It turns task History on, creates the task \TaskschedBench, runs it for -FillSeconds seconds so it has a History to
-  show, and deletes it at the end. The events stay in the History log.
+  It turns task History on, creates two test tasks, runs the first for -FillSeconds seconds so it has a
+  History to show, and deletes both at the end. The events stay in the History log.
 
   Both programs are driven and timed from outside in the same way. A window counts as frozen while it does not answer
   a message (WM_NULL), which is also how Windows decides that a program is "Not responding".
@@ -121,11 +121,17 @@ function Measure-Tasksched {
         $listMs = $sw.Elapsed.TotalMilliseconds
         Start-Sleep -Seconds 3
         $probe = New-Object FreezeProbe $main
+        # Until now the History list shows every task's events; the selected task has fewer.
+        $history = [Win]::GetDlgItem($main, 102)
+        $all = [Win]::Rows($history)
+        $pick = [Diagnostics.Stopwatch]::StartNew()
         [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null
+        Wait-For 'the History' { $n = [Win]::Rows($history); $n -gt 0 -and $n -lt $all } | Out-Null
+        $historyMs = $pick.Elapsed.TotalMilliseconds
         $freeze = Wait-Quiet $probe
-        $shown = [Win]::Rows([Win]::GetDlgItem($main, 102))
-        Write-Host ('  tasksched: list {0:N0} ms, longest freeze {1:N0} ms, {2} History events' -f $listMs, $freeze, $shown)
-        [pscustomobject]@{ List = $listMs; Freeze = $freeze }
+        $shown = [Win]::Rows($history)
+        Write-Host ('  tasksched: list {0:N0} ms, History {1:N0} ms, longest freeze {2:N0} ms, {3} of {4} events' -f $listMs, $historyMs, $freeze, $shown, $all)
+        [pscustomobject]@{ List = $listMs; History = $historyMs; Freeze = $freeze }
     } finally {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
@@ -154,15 +160,18 @@ function Measure-BuiltIn {
         Start-Sleep -Seconds 3
         if ($ShowWindows) { Show-Windows $main }
         $probe = New-Object FreezeProbe $main
+        $pick = [Diagnostics.Stopwatch]::StartNew()
         [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null
         $tabs = Wait-For 'the task''s tabs' { [Win]::Inside($main, 'SysTabControl32') | Select-Object -First 1 }
         $last = [int][Win]::SendMessage($tabs, 0x1304, $none, $none) - 1                   # TCM_GETITEMCOUNT
         [Win]::SendMessage($tabs, 0x1330, [IntPtr]$last, $none) | Out-Null                 # TCM_SETCURFOCUS: History
+        Wait-For 'the History' { Find-List $main 'WindowsForms10.SysListView32' 0 100 } | Out-Null
+        $historyMs = $pick.Elapsed.TotalMilliseconds
         $freeze = Wait-Quiet $probe
         if ($ShowWindows) { Show-Windows $main }
         $shown = ([Win]::Inside($main, 'WindowsForms10.SysListView32') | ForEach-Object { [Win]::Rows($_) } | Measure-Object -Maximum).Maximum
-        Write-Host ('  taskschd.msc: library {0:N0} ms, list {1:N0} ms, longest freeze {2:N0} ms, {3} History events' -f $libraryMs, $listMs, $freeze, $shown)
-        [pscustomobject]@{ List = $listMs; Freeze = $freeze }
+        Write-Host ('  taskschd.msc: library {0:N0} ms, list {1:N0} ms, History {2:N0} ms, longest freeze {3:N0} ms, {4} events' -f $libraryMs, $listMs, $historyMs, $freeze, $shown)
+        [pscustomobject]@{ List = $listMs; History = $historyMs; Freeze = $freeze }
     } finally {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
@@ -181,7 +190,9 @@ $def.Settings.MultipleInstances = 0   # run in parallel
 $action = $def.Actions.Create(0)
 $action.Path = 'cmd.exe'; $action.Arguments = '/c exit 0'
 $task = $root.RegisterTaskDefinition($TaskName, $def, 6, $null, $null, 3)
+$other = $root.RegisterTaskDefinition("$TaskName 2", $def, 6, $null, $null, 3)
 try {
+    1..5 | ForEach-Object { $other.Run($null) | Out-Null }
     $fill = [Diagnostics.Stopwatch]::StartNew(); $n = 0
     while ($fill.Elapsed.TotalSeconds -lt $FillSeconds) {
         $task.Run($null) | Out-Null; $n++
@@ -199,11 +210,14 @@ try {
     }
 } finally {
     $root.DeleteTask($TaskName, 0)
+    $root.DeleteTask("$TaskName 2", 0)
 }
 
 "Median of $Runs runs, History log with $events events:"
 foreach ($r in @(@('tasksched', $ours), @('taskschd.msc', $stock))) {
-    '  {0,-13} launch to task list {1,6:N0} ms ({2}); longest freeze opening History {3,6:N0} ms ({4})' -f $r[0],
-        (Median $r[1].List), (($r[1].List | ForEach-Object { '{0:N0}' -f $_ }) -join ', '),
-        (Median $r[1].Freeze), (($r[1].Freeze | ForEach-Object { '{0:N0}' -f $_ }) -join ', ')
+    '  {0}' -f $r[0]
+    foreach ($m in @(@('List', 'launch to task list'), @('History', 'selecting a task to its History'), @('Freeze', 'longest freeze meanwhile'))) {
+        $values = @($r[1] | ForEach-Object { $_.($m[0]) })
+        '    {0,-32} {1,6:N0} ms ({2})' -f $m[1], (Median $values), (($values | ForEach-Object { '{0:N0}' -f $_ }) -join ', ')
+    }
 }
