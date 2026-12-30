@@ -195,8 +195,15 @@ try {
         $task.Run($null) | Out-Null; $n++
         if ($n % 20 -eq 0) { Start-Sleep -Milliseconds 100 }
     }
-    Start-Sleep -Seconds 5
-    $events = (Get-WinEvent -ListLog $Log).RecordCount
+    # On a slow PC the runs queue up. Wait until they are done and the log has stopped growing.
+    $events = -1; $settle = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        Start-Sleep -Seconds 5
+        $now = (Get-WinEvent -ListLog $Log).RecordCount
+        if ($now -eq $events) { break }
+        if ($settle.Elapsed.TotalMinutes -gt 5) { throw 'The History log keeps growing' }
+        $events = $now
+    }
     Write-Host "Ran $TaskName $n times. The History log has $events events."
 
     $rootTasks = $root.GetTasks(1).Count
