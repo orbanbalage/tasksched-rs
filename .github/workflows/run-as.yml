@@ -34,7 +34,3 @@ jobs:
         with:
           name: uitest
           path: target/uitest
-      - name: TEMPORARY failure screenshots in the log
-        if: always()
-        shell: pwsh
-        run: Get-ChildItem target/uitest -Recurse -Filter *.png | Where-Object Name -match 'failed|folder-|tree-exp' | ForEach-Object { "SHOT $($_.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)))" }
