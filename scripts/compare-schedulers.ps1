@@ -19,7 +19,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders
+# PowerShell doesn't load these by itself, and without them the classic Win32 lists show no rows.
+$providers = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'UIAutomationClientsideProviders' }
+[System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($providers.GetName())
 Add-Type @'
 using System;
 using System.Diagnostics;
@@ -89,6 +92,7 @@ function Measure-One([bool]$BuiltIn) {
     try {
         $window = Wait-Element $A::RootElement (Where-Is $A::ProcessIdProperty $p.Id) 60 $Scope::Children
         if (-not $window) { throw 'no window' }
+        $windowMs = $sw.Elapsed.TotalMilliseconds
         if ($BuiltIn) {
             # It starts on an overview page, so ask for the library as soon as the tree has it.
             $library = Wait-Element $window (Both (Where-Is $A::NameProperty 'Task Scheduler Library') (Where-Is $A::ControlTypeProperty $Type::TreeItem))
@@ -98,6 +102,7 @@ function Measure-One([bool]$BuiltIn) {
         $row = Wait-Element $window $isTask
         if (-not $row) { if ($DumpUi) { Show-Tree $window }; throw 'no task list' }
         $listMs = $sw.Elapsed.TotalMilliseconds
+        Write-Host ('  {0}: window {1:N0} ms, list {2:N0} ms' -f $p.ProcessName, $windowMs, $listMs)
         Start-Sleep -Seconds 3
         if ($DumpUi) { Show-Tree $window }
 
@@ -147,9 +152,9 @@ try {
 
     $ours = @(); $stock = @()
     for ($i = 1; $i -le $Runs; $i++) {
-        $ours += Measure-One $false
         $stock += Measure-One $true
-        $DumpUi = $false
+        $ours += Measure-One $false
+        $script:DumpUi = $false
     }
 } finally {
     $root.DeleteTask($TaskName, 0)
