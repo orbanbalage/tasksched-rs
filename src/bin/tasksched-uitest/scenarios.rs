@@ -373,7 +373,9 @@ impl Ctx {
         };
         let (item, _, _) = need(item, "the test folder is not in the tree")?;
         self.front();
-        app::tree_click(self.tree, *item);
+        if !app::tree_click(self.tree, *item) {
+            return Err("the test folder doesn't scroll into view".into());
+        }
         win::wait_for(secs(10), || app::list_find(self.tasks, TASK))
             .map(|_| ())
             .ok_or_else(|| "the test task never showed up in the list".into())
