@@ -8,9 +8,11 @@
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::BSTR;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BSTR, w};
 
 use crate::{app, fixture, png, scenarios, win};
 use tasksched::tasks::connect;
@@ -87,6 +89,35 @@ fn add_samples() -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Covers the screen in white, so nothing else shows through the window's
+/// see-through border and round corners.
+fn white_backdrop() -> Result<(), String> {
+    let r = win::screen_rect();
+    const SS_WHITERECT: u32 = 6;
+    // SAFETY: a plain system-class window owned by this thread; it lives
+    // until the process ends, right after the picture.
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            None,
+            WS_POPUP | WS_VISIBLE | WINDOW_STYLE(SS_WHITERECT),
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| format!("backdrop: {e}"))?;
+        // Paints it now: this thread runs no message loop.
+        let _ = UpdateWindow(h);
+    }
+    Ok(())
+}
+
 fn shoot(pid: u32, file: &std::path::Path) -> Result<(), String> {
     let wait = Duration::from_secs(15);
     let main = win::wait_for(wait, || {
@@ -118,6 +149,7 @@ fn shoot(pid: u32, file: &std::path::Path) -> Result<(), String> {
         .ok_or("the sample task has no History")?;
     // Let the next background refresh settle.
     win::sleep(6000);
+    white_backdrop()?;
     win::activate(main);
     win::park_mouse(main);
     win::sleep(500);
