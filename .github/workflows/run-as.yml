@@ -34,7 +34,3 @@ jobs:
         with:
           name: run-as-screens
           path: target/uitest
-      - name: TEMPORARY screenshots in the log
-        if: always()
-        shell: pwsh
-        run: Get-ChildItem target/uitest -Recurse -Filter *.png | ForEach-Object { "SHOT $($_.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)))" }

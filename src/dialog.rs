@@ -1310,7 +1310,7 @@ fn submit() {
         } else if s.run_as.user.is_empty() {
             Some("Enter the account to run the task as on the General tab.")
         } else if s.run_as.needs_password() && s.run_as.password.is_empty() {
-            Some("Enter the account password on the General tab to save this task.")
+            Some("Enter the account's password on the General tab.")
         } else {
             None
         };
