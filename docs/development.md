@@ -47,12 +47,17 @@ cargo uitest --only=create    # just the steps whose name contains "create"
 
 - Needs Windows 11 Pro, Enterprise or Education 24H2 or later with Windows Sandbox turned on, and the [sandbox-mcp](https://github.com/shanselman/sandbox-mcp/releases) CLI: unpack its portable ZIP and set `SBX` to the full path of its `sbx.cmd` (or put that folder on the PATH). `sbx doctor` checks the PC.
 - The sandbox window may be minimized or covered while it runs. Starting the sandbox adds about 25 seconds: a quick run takes about 3½ minutes, a full one about 4½.
+- Only there, the test also makes a local account and saves tasks for it and for SYSTEM.
 - Not covered there: your own tasks and their History (the sandbox has a fresh Task Scheduler with only Windows' own tasks) and your own display scale (the sandbox runs at 100 %).
 
 ```
 $env:SBX = "C:\path\to\sandbox-mcp\sbx.cmd"   # where you unpacked the ZIP
 cargo uitest-sandbox --quick
 ```
+
+## Run-as test
+
+`tests/run_as.rs` saves a task as SYSTEM, another user, a group and so on, runs it and checks who it ran as. It needs administrator rights and a throwaway account, so it is skipped by `cargo test` and runs on GitHub ("Run-as test") when a pull request changes that code. The same workflow also does a quick UI test and keeps the screenshots.
 
 ## Icon test
 

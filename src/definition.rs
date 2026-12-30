@@ -5,11 +5,14 @@
 //! only what the dialog shows, so settings the dialog doesn't know about
 //! (repetition, event triggers, network conditions, ...) are kept.
 
-use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::Foundation::{
+    SCHED_S_BATCH_LOGON_PROBLEM, VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE,
+};
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
 use windows::core::{BSTR, Interface, Result};
 
+use crate::account::{self, RunAs};
 use crate::tasks::{split_path, variant_i32};
 use crate::util::{boundary_to_local, local_to_utc_boundary};
 
@@ -240,11 +243,7 @@ pub struct TaskSpec {
     pub folder: String,
     pub name: String,
     pub description: String,
-    pub user: String,
-    pub logon_label: String,
-    /// "Run whether user is logged on or not" tasks need the password to save.
-    pub needs_password: bool,
-    pub password: String,
+    pub run_as: RunAs,
     pub enabled: bool,
     pub highest: bool,
     pub hidden: bool,
@@ -724,18 +723,6 @@ fn save_triggers(def: &ITaskDefinition, triggers: &[TriggerSpec], user: &str) ->
     Ok(())
 }
 
-fn logon_label(t: TASK_LOGON_TYPE) -> &'static str {
-    match t {
-        TASK_LOGON_INTERACTIVE_TOKEN => "only when user is logged on",
-        TASK_LOGON_PASSWORD | TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD => {
-            "whether user is logged on or not"
-        }
-        TASK_LOGON_S4U => "whether user is logged on or not, without password",
-        TASK_LOGON_SERVICE_ACCOUNT => "as a service account",
-        _ => "group",
-    }
-}
-
 fn current_user(svc: &ITaskService) -> String {
     // SAFETY: plain getters on a connected ITaskService; the returned BSTRs are owned.
     unsafe {
@@ -763,10 +750,7 @@ pub fn new_spec(svc: &ITaskService, folder: &str) -> TaskSpec {
         folder: folder.to_string(),
         name: String::new(),
         description: String::new(),
-        user: current_user(svc),
-        logon_label: logon_label(TASK_LOGON_INTERACTIVE_TOKEN).into(),
-        needs_password: false,
-        password: String::new(),
+        run_as: RunAs::new(current_user(svc)),
         enabled: true,
         highest: false,
         hidden: false,
@@ -795,7 +779,7 @@ fn get_definition(svc: &ITaskService, path: &str) -> Result<ITaskDefinition> {
 pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
     let def = get_definition(svc, path)?;
     let (folder, name) = split_path(path);
-    spec_from_definition(&def, Some(path), folder, name)
+    spec_from_definition(&def, Some(path), folder, name, current_user(svc))
 }
 
 /// Builds a task from an exported XML file, the way taskschd.msc's
@@ -818,7 +802,7 @@ pub fn import(svc: &ITaskService, folder: &str, name: &str, xml: &str) -> Result
         }
         let mut text = BSTR::new();
         def.XmlText(&raw mut text)?;
-        let mut spec = spec_from_definition(&def, None, folder, name)?;
+        let mut spec = spec_from_definition(&def, None, folder, name, current_user(svc))?;
         spec.import_xml = Some(text.display().to_string());
         Ok(spec)
     }
@@ -829,6 +813,7 @@ fn spec_from_definition(
     path: Option<&str>,
     folder: &str,
     name: &str,
+    me: String,
 ) -> Result<TaskSpec> {
     // SAFETY: COM getters on a live ITaskDefinition; every out-param is a local that outlives its call, and cast() checks each interface.
     unsafe {
@@ -840,7 +825,8 @@ fn spec_from_definition(
         let mut level = TASK_RUNLEVEL_TYPE::default();
         let _ = pr.RunLevel(&raw mut level);
         let mut user = get_bstr(|p| pr.UserId(p));
-        if user.is_empty() {
+        let group = user.is_empty();
+        if group {
             user = get_bstr(|p| pr.GroupId(p));
         }
 
@@ -889,10 +875,7 @@ fn spec_from_definition(
             folder: folder.to_string(),
             name: name.to_string(),
             description: get_bstr(|p| reg.Description(p)),
-            user,
-            logon_label: logon_label(logon).into(),
-            needs_password: logon == TASK_LOGON_PASSWORD,
-            password: String::new(),
+            run_as: RunAs::existing(user, logon, group, me),
             enabled: get_bool(|p| st.Enabled(p)),
             highest: level == TASK_RUNLEVEL_HIGHEST,
             hidden: get_bool(|p| st.Hidden(p)),
@@ -909,8 +892,35 @@ fn spec_from_definition(
     }
 }
 
-/// Saves the spec and returns the task's full path.
-pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
+/// A saved task: its full path, and anything the user must still do.
+#[derive(Clone, Debug)]
+pub struct Saved {
+    pub path: String,
+    pub warning: Option<&'static str>,
+}
+
+/// Why a task wasn't saved, ready to show.
+struct SaveError(String);
+
+impl From<windows::core::Error> for SaveError {
+    fn from(e: windows::core::Error) -> Self {
+        Self(account::explain(e.code(), &e.message().to_string()))
+    }
+}
+
+impl From<String> for SaveError {
+    fn from(e: String) -> Self {
+        Self(e)
+    }
+}
+
+/// Saves the spec as a task. The error is a message for the user.
+pub fn save(svc: &ITaskService, spec: &TaskSpec) -> std::result::Result<Saved, String> {
+    try_save(svc, spec).map_err(|e| e.0)
+}
+
+fn try_save(svc: &ITaskService, spec: &TaskSpec) -> std::result::Result<Saved, SaveError> {
+    let me = current_user(svc);
     // SAFETY: COM calls on a connected ITaskService and the definition it returned, on this worker thread only; BSTR/VARIANT arguments are owned locals that outlive each call.
     unsafe {
         let def = match (&spec.path, &spec.import_xml) {
@@ -926,10 +936,9 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
         reg.SetDescription(&BSTR::from(spec.description.as_str()))?;
         let pr = def.Principal()?;
         if spec.path.is_none() && spec.import_xml.is_none() {
-            reg.SetAuthor(&BSTR::from(spec.user.as_str()))?;
-            pr.SetUserId(&BSTR::from(spec.user.as_str()))?;
-            pr.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+            reg.SetAuthor(&BSTR::from(me.as_str()))?;
         }
+        spec.run_as.apply(&pr)?;
         pr.SetRunLevel(if spec.highest {
             TASK_RUNLEVEL_HIGHEST
         } else {
@@ -952,7 +961,7 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
             st.SetExecutionTimeLimit(&BSTR::from(limit))?;
         }
 
-        save_triggers(&def, &spec.triggers, &spec.user)?;
+        save_triggers(&def, &spec.triggers, spec.run_as.logon_trigger_user(&me))?;
 
         // Actions: update edited ones first (indexes shift once we remove).
         let ac = def.Actions()?;
@@ -991,8 +1000,8 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
             user = get_bstr(|p| pr.GroupId(p));
         }
         let user_v = BstrVariant::new(&user);
-        let pass_v = BstrVariant::new(if spec.needs_password {
-            &spec.password
+        let pass_v = BstrVariant::new(if spec.run_as.needs_password() {
+            spec.run_as.password.reveal()
         } else {
             ""
         });
@@ -1001,16 +1010,33 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
             None => spec.name.clone(),
         };
         let folder = svc.GetFolder(&BSTR::from(spec.folder.as_str()))?;
-        let task = folder.RegisterTaskDefinition(
-            &BSTR::from(name.as_str()),
-            &def,
+        let name_b = BSTR::from(name.as_str());
+        // Through the vtable, because the wrapper drops success codes, and
+        // one of them says that the account may not start the task.
+        // The VARIANTs go by value as bit copies; the callee doesn't free its
+        // arguments, so `user_v` and `pass_v` still own the strings.
+        let mut task = std::ptr::null_mut();
+        let hr = (Interface::vtable(&folder).RegisterTaskDefinition)(
+            Interface::as_raw(&folder),
+            name_b.as_ptr().cast_mut().cast(),
+            Interface::as_raw(&def),
             TASK_CREATE_OR_UPDATE.0,
-            &user_v.0,
-            &pass_v.0,
+            std::ptr::read(&raw const user_v.0),
+            std::ptr::read(&raw const pass_v.0),
             logon,
-            &VARIANT::default(),
-        )?;
-        Ok(task.Path().map(|b| b.display().to_string()).unwrap_or(name))
+            VARIANT::default(),
+            &raw mut task,
+        );
+        // Takes over the reference the call returned, so it is released.
+        let task = (!task.is_null()).then(|| IRegisteredTask::from_raw(task));
+        hr.ok()?;
+        Ok(Saved {
+            path: task
+                .and_then(|t| t.Path().ok())
+                .map(|b| b.display().to_string())
+                .unwrap_or(name),
+            warning: (hr == SCHED_S_BATCH_LOGON_PROBLEM).then_some(account::BATCH_RIGHT_WARNING),
+        })
     }
 }
 
@@ -1065,7 +1091,7 @@ mod tests {
             let svc = crate::tasks::connect().expect("Task Scheduler service");
             let def = svc.NewTask(0).unwrap();
             def.SetXmlText(&BSTR::from(xml)).unwrap();
-            let mut spec = spec_from_definition(&def, None, "\\", "test").unwrap();
+            let mut spec = spec_from_definition(&def, None, "\\", "test", String::new()).unwrap();
             edit(&mut spec.triggers);
             save_triggers(&def, &spec.triggers, "someone").unwrap();
             let mut out = BSTR::new();

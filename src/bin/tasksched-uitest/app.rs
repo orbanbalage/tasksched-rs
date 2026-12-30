@@ -2,6 +2,8 @@
 //! list views, tab control and combo box. Pointers in these messages are
 //! addresses inside the app, so they go through `Remote`.
 
+use std::time::Duration;
+
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Controls::*;
@@ -84,18 +86,24 @@ pub fn tree_selected(tree: HWND) -> Option<isize> {
     tree_next(tree, 0, TVGN_CARET)
 }
 
-/// Scrolls `item` into view and clicks its label.
+/// Scrolls `item` into view and clicks its label. Right after a big expand
+/// the tree can take a moment to scroll, so this waits until the item is
+/// really inside it: a click anywhere else would land in another window.
 pub fn tree_click(tree: HWND, item: isize) -> bool {
-    let _ = win::send(tree, TVM_ENSUREVISIBLE, 0, item);
-    win::sleep(60);
-    match rect_query(tree, TVM_GETITEMRECT, 1, item as i64) {
-        Some(r) => {
-            let (x, y) = win::center(&to_screen(tree, r));
-            win::click_at(x, y);
-            true
-        }
-        None => false,
+    let spot = win::wait_for(Duration::from_secs(3), || {
+        let _ = win::send(tree, TVM_ENSUREVISIBLE, 0, item);
+        win::sleep(60);
+        let r = to_screen(tree, rect_query(tree, TVM_GETITEMRECT, 1, item as i64)?);
+        let c = win::client_screen(tree);
+        // A long label may reach past the right edge; click what shows of it.
+        let (left, right) = (r.left.max(c.left), r.right.min(c.right));
+        let y = (r.top + r.bottom) / 2;
+        (left < right && y > c.top && y < c.bottom).then_some(((left + right) / 2, y))
+    });
+    if let Some((x, y)) = spot {
+        win::click_at(x, y);
     }
+    spot.is_some()
 }
 
 // ---- List view ----

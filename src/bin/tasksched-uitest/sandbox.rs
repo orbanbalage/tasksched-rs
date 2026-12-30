@@ -17,6 +17,10 @@ const GUEST_OUT: &str = r"C:\apps\uitest";
 /// A full run takes about 4 minutes in the sandbox; leave plenty of room.
 const RUN_TIMEOUT_SECS: u32 = 1200;
 
+/// Lets the test make a local account and save tasks for it. Only ever passed
+/// in here, where the whole Windows goes away afterwards.
+pub const THROWAWAY_ACCOUNT: &str = "--throwaway-account";
+
 /// The sandbox-mcp CLI: `%SBX%`, or `sbx.cmd` on the PATH.
 fn find_sbx() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("SBX").map(PathBuf::from) {
@@ -143,7 +147,7 @@ pub fn main(stamp: &str) -> ExitCode {
         .map(|a| format!("'{}'", a.replace('\'', "''")))
         .collect();
     let command = format!(
-        "& '{GUEST_BIN}\\tasksched-uitest.exe' {}; exit $LASTEXITCODE",
+        "& '{GUEST_BIN}\\tasksched-uitest.exe' {THROWAWAY_ACCOUNT} {}; exit $LASTEXITCODE",
         pass.join(" ")
     );
     println!("Running the test in the sandbox; its log shows when it ends (quick 2 min, full 4).");

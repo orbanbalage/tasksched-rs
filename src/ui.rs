@@ -95,7 +95,7 @@ struct SpecMsg {
 }
 /// (task path, file) on success.
 struct ExportedMsg(Result<(String, PathBuf), String>);
-struct SavedMsg(Result<String, String>);
+struct SavedMsg(Result<definition::Saved, String>);
 
 struct TasksMsg(Result<TaskList, String>);
 struct ActionMsg {
@@ -172,6 +172,9 @@ struct State {
     hist_refresh_pending: bool,
 
     tasks_status: String,
+    /// Until then a refresh leaves `tasks_status` alone, so that "Saved …"
+    /// can be read before the task count takes its place.
+    status_until: Option<Instant>,
     hist_status: String,
 }
 
@@ -442,6 +445,7 @@ pub fn run(start: Instant) {
                 hist_done: false,
                 hist_refresh_pending: false,
                 tasks_status: "Loading tasks…".into(),
+                status_until: None,
                 hist_status: String::new(),
             })
         });
@@ -647,7 +651,7 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
             }
             Cmd::Save(spec) => {
                 let r = match &svc {
-                    Some(s) => definition::save(s, &spec).map_err(|e| e.message().to_string()),
+                    Some(s) => definition::save(s, &spec),
                     None => Err("Could not connect to the Task Scheduler service".to_string()),
                 };
                 post(hwnd, UiMsg::Saved(SavedMsg(r)));
@@ -1334,7 +1338,7 @@ fn on_tasks(msg: TasksMsg) {
                     now.wSecond,
                     REFRESH_EVERY_MS / 1000
                 );
-                s.tasks_status = if s.first_load {
+                let counts = if s.first_load {
                     format!(
                         "{} tasks in {} folders: {timing}, on screen at {}",
                         list.rows.len(),
@@ -1348,6 +1352,9 @@ fn on_tasks(msg: TasksMsg) {
                         list.folders.len()
                     )
                 };
+                if s.status_until.is_none_or(|t| t <= Instant::now()) {
+                    s.tasks_status = counts;
+                }
                 s.cells = list.rows.iter().map(task_cells).collect();
                 s.rows = list.rows;
                 let changed = s.folders != list.folders;
@@ -1738,9 +1745,10 @@ fn on_spec(msg: SpecMsg) {
 
 fn on_saved(msg: SavedMsg) {
     dialog::on_saved(&msg.0);
-    if let Ok(path) = &msg.0 {
+    if let Ok(saved) = &msg.0 {
         with_state(|s| {
-            s.tasks_status = format!("Saved {path}");
+            s.tasks_status = format!("Saved {}", saved.path);
+            s.status_until = Some(Instant::now() + Duration::from_secs(3));
             // Force a full reload so a new task (or folder) shows up right away.
             s.reload_pending = false;
         });
