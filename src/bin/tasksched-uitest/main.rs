@@ -16,6 +16,8 @@ mod fixture;
 #[cfg(windows)]
 mod png;
 #[cfg(windows)]
+mod readme;
+#[cfg(windows)]
 mod record;
 #[cfg(windows)]
 mod sandbox;
@@ -28,6 +30,9 @@ mod win;
 fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--sandbox") {
         return sandbox::main(&scenarios::stamp());
+    }
+    if std::env::args().any(|a| a == "--readme-shot") {
+        return readme::main();
     }
     scenarios::main()
 }

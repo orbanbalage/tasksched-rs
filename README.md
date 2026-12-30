@@ -1,114 +1,114 @@
-# tasksched
+<div align="center">
 
-A fast, non-blocking front end for the built-in Windows Task Scheduler, written in Rust with classic Win32.
-It browses every task folder, runs, ends, enables, disables and deletes tasks, and shows filterable History, all without freezing. It also measures itself so we can compare it against `taskschd.msc`.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/header-dark.svg">
+  <img src="docs/images/header-light.svg" width="520" alt="tasksched-rs">
+</picture>
 
-Requires Windows 10 or 11.
+**The Windows Task Scheduler, without the wait.**<br>
+A native front end for the tasks already on your PC, written in Rust. Click a task and its History is there.
 
-## How it works
+[![clippy](https://github.com/orbanbalage/tasksched-rs/actions/workflows/clippy.yml/badge.svg?branch=main)](https://github.com/orbanbalage/tasksched-rs/actions/workflows/clippy.yml)
+[![Latest release](https://img.shields.io/github/v/release/orbanbalage/tasksched-rs)](https://github.com/orbanbalage/tasksched-rs/releases/latest)
+![Windows 10 and later](https://img.shields.io/badge/Windows-10%2B-0078D4)
+![Built with Rust](https://img.shields.io/badge/built_with-Rust-D34516?logo=rust)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3f8ae6)](LICENSE)
 
-- Tasks come from the Task Scheduler COM API (`ITaskService`) on a background thread.
-- History is the `Microsoft-Windows-TaskScheduler/Operational` event log. It is read newest first, 256 events per page, on a second background thread. Clicking another task cancels the old query.
-- Run, end, enable, disable and delete also run on the background Task Scheduler thread; the row updates when the service answers.
-- The task list refreshes itself every 5 seconds in the background, keeping your selection and scroll position.
-- History refreshes every 5 seconds too. It only asks the event log for events newer than the newest one shown, so a refresh costs almost nothing, and new events appear on top without moving the rows you are looking at.
-- The History filter runs over the rows already loaded, so it updates as you type.
-- Both lists are virtual ListViews, which only draw the visible rows.
-- The UI thread never waits on COM or the event log.
+[Get it](#get-it) · [What it does](#what-it-does) · [Shortcuts](#shortcuts) · [How it stays fast](#how-it-stays-fast) · [Development](docs/development.md)
 
-## Build
+<img src="docs/images/main-window.png" width="900" alt="The main window: folders on the left, a folder's tasks at the top right, and the selected task's History with a filter box below">
 
-1. Install Rust from <https://rustup.rs> (pick the default MSVC toolchain, and let it install the Visual Studio Build Tools if asked).
-2. In this folder run:
+</div>
 
-   ```
-   cargo build --release
-   ```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
+  <img src="docs/images/speed-light.svg" width="800" alt="Open a task's History: tasksched-rs 0.05 s, built-in Task Scheduler 3.9 s. Launch to task list: tasksched-rs 0.37 s, built-in Task Scheduler 2.3 s">
+</picture>
 
-You get `target\release\tasksched.exe` (the window) and `target\release\tasksched-bench.exe` (headless timings).
+[Measured on 30 December 2026](https://github.com/orbanbalage/tasksched-rs/actions/runs/52650628489), from outside and in the same way for both. History is timed until the first events appear. Run it on your own PC with `scripts\compare-schedulers.ps1`.
 
-The app icon (`assets/tasksched.ico`) is original artwork made by `assets/make_icon.py` ("rs" set in Alfa Slab One, SIL OFL, in `assets/fonts/`), and `build.rs` embeds it with the Windows SDK's `rc.exe`.
+## Get it
 
-## Measure (please send me the results)
+**[Download tasksched.exe](https://github.com/orbanbalage/tasksched-rs/releases/latest/download/tasksched.exe)** for 64-bit Windows 10 or later. It's a single file with nothing to install. Older versions are on the [releases page](https://github.com/orbanbalage/tasksched-rs/releases).
 
-Run these from an **administrator** terminal, so all tasks and the full history are visible. Make sure History is enabled (in taskschd.msc: Action > Enable All Tasks History) and has been on for a while.
+The .exe isn't code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
 
-1. **Log size:** `wevtutil gli Microsoft-Windows-TaskScheduler/Operational` (note `numberOfLogRecords` and `fileSize`).
-2. **Headless timings:** `target\release\tasksched-bench.exe`. It prints the results and saves them to `bench.txt`.
-3. **The prototype window:** start `target\release\tasksched.exe`. The status bar shows how long the task list and History took. Click through several tasks quickly and check that the window stays responsive.
-4. **The stock tool, for comparison** (a phone stopwatch is fine):
-   - time from starting `taskschd.msc` until the task list in Task Scheduler Library appears
-   - pick a task, open its History tab, and time until events appear
-   - click 5 different tasks quickly with the History tab open, and note whether it freezes and for how long
+<details>
+<summary><b>Build it yourself</b></summary>
+<br>
 
-Send `bench.txt`, the status bar text (a screenshot is fine), and your stopwatch numbers.
-
-## Using it
-
-- Pick a folder on the left. Selecting a folder shows the History of all tasks; selecting a task shows its own History.
-- **Action** menu, or right-click a task: Create Task, Properties, Import Task, Export, Run, End, Enable, Disable, Delete, Refresh.
-- **Create Task** (Ctrl+N) and **Properties** (double-click a task) open a dialog with General, Triggers, Actions and Settings tabs. Editing keeps any settings the dialog doesn't show (repetition, event triggers, network conditions and so on). Triggers you can add and edit: one time, daily, weekly, at log on, at startup. To edit one, select it, change the fields below the list and press **Update selected**; its other settings (repetition, expiry, time zone and so on) stay, even if you change its type. Only a delay is dropped when you switch between a timed trigger and a log on or startup one. Triggers of other kinds are kept and can be deleted.
-- **Import Task…** reads an exported task XML file (UTF-16 or UTF-8) and opens it in the Create Task dialog, named after the file, so you can rename it or give the account password before it is registered in the selected folder. **Export…** saves the selected task as UTF-16 XML, the same format `taskschd.msc` and `schtasks /xml` use.
-- Keyboard: **Enter** runs and **Del** deletes the selected task (with a confirmation), **Ctrl+N** creates a task, **F5** refreshes, **Tab** moves between panes.
-- Changing tasks in system folders needs an administrator terminal; otherwise you get an "access denied" message.
-
-## Known limits
-
-- The dialog can't yet add or edit monthly, event or idle triggers, or change the account a task runs as.
-- An installer is still to come (rest of step 4).
-- History shows time, event ID, level and category. The full event message is not rendered yet.
-- Tasks the current user isn't allowed to read are skipped.
-
-## UI test (slow, opt-in)
-
-`cargo uitest` starts the real app and clicks through everything a user can click: every menu, every folder in the tree, both lists and their column headers, the History filter, the right-click menu, Run/End/Enable/Disable/Delete, and the Create Task and Properties dialogs (every tab, button, check box, trigger type, the date picker and Browse). Each screen gets automatic checks for cut-off text, overlapping controls, controls sticking out of their parent, scroll bars with nothing to scroll, label backgrounds that don't match, and leftover paint (after a repaint, a resize, or switching tabs). It also notices hangs, crashes and the keyboard focus getting lost or stuck.
-
-- It is never built by `cargo build`, `cargo test` or `cargo run` (it needs the `uitest` feature).
-- It only changes its own throwaway tasks in a `\TaskschedUITest` folder and deletes them at the end.
-- It sends real mouse and keyboard input, so don't touch the PC while it runs. A full run takes about 4 minutes.
-- Screenshots and `report.md` go to `target\uitest\<date-time>\`. The exit code is non-zero if anything was found.
+You need Rust from [rustup.rs](https://rustup.rs) with the default MSVC toolchain.
 
 ```
-cargo uitest                  # everything
-cargo uitest --quick          # only the first few folders of the tree (about 2 minutes)
-cargo uitest --only=create    # just the steps whose name contains "create"
+git clone https://github.com/orbanbalage/tasksched-rs
+cd tasksched-rs
+cargo build --release
+target\release\tasksched.exe
 ```
 
-### In Windows Sandbox
+</details>
 
-`cargo uitest-sandbox` runs the same test inside a fresh Windows Sandbox, so its mouse and keyboard input stays in there and you can keep using the PC. It builds both exes, starts a sandbox with no network, copies the exes in, runs the test, copies the report back to `target\uitest\sandbox-<date-time>\` and always destroys the sandbox. `--quick` and `--only=` work as above.
-
-- Needs Windows 11 Pro, Enterprise or Education 24H2 or later with Windows Sandbox turned on, and the [sandbox-mcp](https://github.com/shanselman/sandbox-mcp/releases) CLI: unpack its portable ZIP and set `SBX` to the full path of its `sbx.cmd` (or put that folder on the PATH). `sbx doctor` checks the PC.
-- The sandbox window may be minimized or covered while it runs. Starting the sandbox adds about 25 seconds: a quick run takes about 3½ minutes, a full one about 4½.
-- Not covered there: your own tasks and their History (the sandbox has a fresh Task Scheduler with only Windows' own tasks) and your own display scale (the sandbox runs at 100 %).
+Run it as administrator to see every task and to change the ones in system folders. History is off by default in Windows. To turn it on, run this once as administrator:
 
 ```
-$env:SBX = "C:\path\to\sandbox-mcp\sbx.cmd"   # where you unpacked the ZIP
-cargo uitest-sandbox --quick
+wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 ```
 
-## Icon test
+## What it does
 
-`tests/icon_ui.rs` checks the app icon the way Windows shows it: inside `tasksched.exe`, as Explorer draws it at every view size (Small to Extra large, at 100 to 200 % display scale), and on the running window's title bar and taskbar. It is not part of a normal `cargo test`. Run it after a build:
+- **Your existing tasks.** It talks to the Task Scheduler service built into Windows, so there is nothing to migrate and you can switch back any time.
+- **History you can use.** Pick a task to see its events, or a folder to see everyone's. Filter by date, event ID, level or category as you type.
+- **Run, end, enable, disable, delete.** From the menu, a right-click or the keyboard.
+- **Create and edit tasks.** General, Triggers, Actions and Settings tabs. Whatever the dialog doesn't show, such as repetition or network conditions, is kept as it was.
+- **Import and export.** The same XML format as `taskschd.msc` and `schtasks /xml`.
+- **Always current.** Tasks and History refresh every 5 seconds without losing your place.
 
+<details>
+<summary><b>How does it compare with the built-in Task Scheduler?</b></summary>
+<br>
+
+| | tasksched-rs | Built-in Task Scheduler |
+|---|:---:|:---:|
+| Open a task's History (4,776 events) | 0.05 s | 3.9 s |
+| Launch to task list | 0.37 s | 2.3 s |
+| Run, end, enable, disable, delete | ✅ | ✅ |
+| Create and edit tasks, XML import and export | ✅ | ✅ |
+| Filter History as you type | ✅ | ❌ |
+| Change an existing trigger | ✅ | ✅ |
+| Add or change monthly, on-event and on-idle triggers | ❌ existing ones are kept | ✅ |
+| Change the account a task runs as | ❌ | ✅ |
+| Full text of a History event | ❌ | ✅ |
+| Other computers | ❌ | ✅ |
+
+</details>
+
+## Shortcuts
+
+| Key | Does |
+|---|---|
+| <kbd>Enter</kbd> | Run the selected task |
+| <kbd>Del</kbd> | Delete it, after asking |
+| Double-click | Open its Properties |
+| <kbd>Ctrl</kbd>+<kbd>N</kbd> | Create a task |
+| <kbd>F5</kbd> | Refresh now |
+| <kbd>Tab</kbd> | Move between folders, tasks, filter and History |
+
+## How it stays fast
+
+The window never waits for Windows. One background thread talks to the Task Scheduler service and another reads the event log, newest events first, 256 at a time. Click another task and the old read is dropped.
+
+```mermaid
+flowchart LR
+    UI["Window<br>draws only visible rows"] -- "list, run, save" --> T["Task thread"]
+    UI -- "show History" --> H["History thread<br>256 events at a time"]
+    T --> S[("Task Scheduler<br>service")]
+    H --> L[("Windows<br>event log")]
+    T -- "rows ready" --> UI
+    H -- "page ready" --> UI
 ```
-cargo test --release --test icon_ui -- --ignored --nocapture
-```
 
-It starts the app for a few seconds but never clicks. Every image it checked is saved under `target\tmp\icon_ui\`.
+A refresh only asks the log for events newer than the newest one on screen, so it costs next to nothing.
 
-## Unsafe code policy
+## Contributing
 
-Nearly all `unsafe` here is Win32/COM FFI. Clippy enforces the rules (see `[lints]` in `Cargo.toml` and `clippy.toml`):
-
-- Every `unsafe` block needs a `// SAFETY:` comment saying why it is sound, and every `unsafe fn` a `# Safety` section.
-- APIs tied to real Rust memory-safety bugs in Microsoft's FORGE lab report (Nov 2026) are banned: unchecked UTF-8 and slice access, `Vec::set_len`, `mem::zeroed`/`transmute`, `env::set_var`, and `process::exit`. A justified use needs `#[expect(clippy::disallowed_methods, reason = "...")]`.
-- Never pass pointers through window messages: any process on the desktop can post to our window. Workers queue results in `INBOX` and post a bare wake-up.
-- Validate sizes and union tags the OS hands back before reading them (see `history::render`).
-
-Run the same check as CI from any OS:
-
-```sh
-rustup target add x86_64-pc-windows-msvc
-cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-```
+[docs/development.md](docs/development.md) covers building, the click-through UI test that runs in Windows Sandbox, the speed comparison, releases, and the rules for `unsafe` code. Licensed under [MIT](LICENSE).
