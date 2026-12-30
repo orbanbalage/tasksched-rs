@@ -1152,16 +1152,152 @@ fn check_saved_trigger(cx: &mut Ctx, days: u32) {
     }
 }
 
-/// Turns the test task's trigger into a monthly one through Properties and
-/// checks what was saved: first by date (from daily), then by weekday.
-fn edit_monthly(cx: &mut Ctx, by_weekday: bool) -> Res {
+/// One change of the test task's trigger through Properties.
+struct TriggerEdit {
+    name: &'static str,
+    /// The type the saved trigger has, and the one to pick (combo rows).
+    shown: usize,
+    new: usize,
+    /// Fills in the fields; gets the page and the Update button.
+    fill: fn(&mut Ctx, HWND, HWND) -> Res,
+    /// What the list must say afterwards.
+    want: &'static str,
+    /// What the saved XML must and must not contain.
+    has: &'static [&'static str],
+    has_not: &'static str,
+}
+
+fn click_box(page: HWND, label: &str) -> Res {
+    let w = checkboxes(page).into_iter().find(|w| w.text == label);
+    win::click(need(w, &format!("no \"{label}\" box"))?.hwnd);
+    Ok(())
+}
+
+/// The page's visible text boxes, top to bottom.
+fn visible_edits(page: HWND) -> Vec<HWND> {
+    of_class(page, "Edit")
+        .into_iter()
+        // SAFETY: plain query.
+        .filter(|h| unsafe { IsWindowVisible(*h) }.as_bool())
+        .collect()
+}
+
+/// Presses Update with fields that must be refused.
+fn must_refuse(cx: &mut Ctx, update: HWND, state: &str, what: &str) {
+    win::click(update);
+    if message_box(cx, state).is_none() {
+        cx.rec.finding(
+            state,
+            "action",
+            &format!("{what} was accepted as a trigger"),
+            None,
+        );
+    }
+}
+
+const TRIGGER_EDITS: [TriggerEdit; 5] = [
+    TriggerEdit {
+        name: "properties-monthly",
+        shown: 1,
+        new: 3,
+        fill: |cx, page, update| {
+            // All months off, then only February.
+            click_box(page, "All")?;
+            click_box(page, "Feb")?;
+            let edits = visible_edits(page);
+            let days = need(edits.first().copied(), "no days of the month box")?;
+            set_edit(days, "30");
+            must_refuse(cx, update, "monthly-impossible-date", "30 February");
+            set_edit(days, "1, 15, last");
+            Ok(())
+        },
+        want: "Monthly in Feb on day 1, 15, last at 23:59, from 2099-01-01 23:59",
+        has: &[
+            "<Day>1</Day>",
+            "<Day>15</Day>",
+            "<Day>Last</Day>",
+            "<February",
+        ],
+        has_not: "<March",
+    },
+    TriggerEdit {
+        name: "properties-weekday",
+        shown: 3,
+        new: 4,
+        fill: |_, page, _| {
+            // "First" is on by default; February comes from the saved trigger.
+            click_box(page, "Last")?;
+            click_box(page, "Mon")
+        },
+        want: "Monthly in Feb on the first, last Mon at 23:59, from 2099-01-01 23:59",
+        has: &[
+            "<Week>1</Week>",
+            "<Week>Last</Week>",
+            "<Monday",
+            "<February",
+        ],
+        has_not: "<March",
+    },
+    TriggerEdit {
+        name: "properties-event",
+        shown: 4,
+        new: 7,
+        fill: |cx, page, update| {
+            must_refuse(cx, update, "event-empty-filter", "an event with no filter");
+            let edits = visible_edits(page);
+            let [_log, source, id] = edits[..] else {
+                return Err(format!("{} event boxes instead of 3", edits.len()));
+            };
+            set_edit(source, "EventLog");
+            set_edit(id, "6005");
+            Ok(())
+        },
+        want: "On an event in System, source EventLog, ID 6005",
+        has: &["Provider[@Name='EventLog'] and EventID=6005"],
+        has_not: "<CalendarTrigger",
+    },
+    TriggerEdit {
+        name: "properties-custom-event",
+        shown: 7,
+        new: 7,
+        fill: |cx, page, _| {
+            // Starts from the simple fields' query.
+            click_box(page, "Custom query (XML)")?;
+            win::sleep(200);
+            let edits = visible_edits(page);
+            let query = need(edits.first().copied(), "no query box")?;
+            let text = win::text_of(query);
+            if !text.contains("EventID=6005") {
+                cx.rec.finding(
+                    "properties-custom-event",
+                    "action",
+                    &format!("the custom query starts as \"{text}\""),
+                    None,
+                );
+            }
+            set_edit(query, &text.replace("EventID=6005", "Level=2"));
+            Ok(())
+        },
+        want: "On an event (custom query)",
+        has: &["Provider[@Name='EventLog'] and Level=2"],
+        has_not: "6005",
+    },
+    TriggerEdit {
+        name: "properties-idle",
+        shown: 7,
+        new: 8,
+        fill: |_, _, _| Ok(()),
+        want: "On idle",
+        has: &["<IdleTrigger"],
+        has_not: "<EventTrigger",
+    },
+];
+
+/// Makes one of [`TRIGGER_EDITS`], saves, and checks the saved task.
+fn change_trigger(cx: &mut Ctx, e: &TriggerEdit) -> Res {
+    let name = e.name;
     cx.select_own(TASK)?;
     cx.menu_command('A', 'P')?;
-    let name = if by_weekday {
-        "properties-weekday"
-    } else {
-        "properties-monthly"
-    };
     let d = find_dialog(cx, name)?;
     d.show(cx, 1);
     let page = d.page(1)?;
@@ -1170,8 +1306,7 @@ fn edit_monthly(cx: &mut Ctx, by_weekday: bool) -> Res {
     let update = need(by_id(page, ID_TRIG_UPDATE), "no Update selected button")?;
     app::list_click(list, 0);
     win::sleep(200);
-    let (shown, new) = if by_weekday { (3, 4) } else { (1, 3) };
-    if app::combo_selected(kind) != Some(shown) {
+    if app::combo_selected(kind) != Some(e.shown) {
         cx.rec.finding(
             name,
             "action",
@@ -1182,79 +1317,33 @@ fn edit_monthly(cx: &mut Ctx, by_weekday: bool) -> Res {
     win::click(kind);
     win::key(VK_ESCAPE);
     win::key(VK_HOME);
-    for _ in 0..new {
+    for _ in 0..e.new {
         win::key(VK_DOWN);
     }
     win::sleep(200);
-    let click_box = |label: &str| -> Res {
-        let w = checkboxes(page).into_iter().find(|w| w.text == label);
-        win::click(need(w, &format!("no \"{label}\" box"))?.hwnd);
-        Ok(())
-    };
-    let (want, parts) = if by_weekday {
-        // "First" is on by default and February comes from the saved trigger.
-        click_box("Last")?;
-        click_box("Mon")?;
-        (
-            "Monthly in Feb on the first, last Mon at 23:59, from 2099-01-01 23:59",
-            [
-                "<Week>1</Week>",
-                "<Week>Last</Week>",
-                "<Monday",
-                "<February",
-            ],
-        )
-    } else {
-        // All months off, then only February.
-        click_box("All")?;
-        click_box("Feb")?;
-        let days = need(
-            of_class(page, "Edit").get(1).copied(),
-            "no days of the month box",
-        )?;
-        // A day February never has must be refused.
-        set_edit(days, "30");
-        win::click(update);
-        if message_box(cx, "monthly-impossible-date").is_none() {
-            cx.rec.finding(
-                name,
-                "action",
-                "30 February was accepted as a trigger",
-                None,
-            );
-        }
-        set_edit(days, "1, 15, last");
-        (
-            "Monthly in Feb on day 1, 15, last at 23:59, from 2099-01-01 23:59",
-            [
-                "<Day>1</Day>",
-                "<Day>15</Day>",
-                "<Day>Last</Day>",
-                "<February",
-            ],
-        )
-    };
+    (e.fill)(cx, page, update)?;
     win::click(update);
     win::sleep(300);
     let got = app::list_text(list, 0, 0);
-    if got != want {
+    if got != e.want {
         cx.rec.finding(
             name,
             "action",
-            &format!("the trigger reads \"{got}\", expected \"{want}\""),
+            &format!("the trigger reads \"{got}\", expected \"{}\"", e.want),
             None,
         );
     }
     d.check(cx, "updated", true);
     press_dialog_button(&d, 1)?;
     if !cx.wait_gone(d.hwnd, 10) {
-        let msg = message_box(cx, "monthly-save-error").unwrap_or_default();
+        let msg = message_box(cx, &format!("{name}-save-error")).unwrap_or_default();
         win::activate(d.hwnd);
         win::key(VK_ESCAPE);
         return Err(format!("OK did not close Properties: {msg}"));
     }
     let xml = cx.fx.task_xml().unwrap_or_default();
-    for part in parts.into_iter().chain(["<Interval>PT5M</Interval>"]) {
+    // The repetition, which the dialog doesn't show, must survive it all.
+    for part in e.has.iter().chain(&["<Interval>PT5M</Interval>"]) {
         if !xml.contains(part) {
             cx.rec.finding(
                 name,
@@ -1264,9 +1353,13 @@ fn edit_monthly(cx: &mut Ctx, by_weekday: bool) -> Res {
             );
         }
     }
-    if xml.contains("<March") {
-        cx.rec
-            .finding(name, "action", "unchecked months were saved", None);
+    if xml.contains(e.has_not) {
+        cx.rec.finding(
+            name,
+            "action",
+            &format!("the saved task still has {}", e.has_not),
+            None,
+        );
     }
     Ok(())
 }
@@ -1546,8 +1639,9 @@ fn properties_dialog(cx: &mut Ctx) -> Res {
     }
     check_saved_trigger(cx, 4);
 
-    edit_monthly(cx, false)?;
-    edit_monthly(cx, true)?;
+    for e in &TRIGGER_EDITS {
+        change_trigger(cx, e)?;
+    }
 
     // Reopen with the Action menu and cancel with the button.
     cx.select_own(TASK)?;

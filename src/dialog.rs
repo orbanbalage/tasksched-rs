@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::definition::{
-    ALL_MONTHS, ActionSpec, MONTHS, TaskSpec, Trigger, TriggerKind, TriggerSpec, WEEKDAYS, WEEKS,
-    month_days_text, parse_month_days,
+    ALL_MONTHS, ActionSpec, EventFilter, MONTHS, TaskSpec, Trigger, TriggerKind, TriggerSpec,
+    WEEKDAYS, WEEKS, month_days_text, parse_month_days,
 };
 use crate::util::wide;
 
@@ -46,12 +46,22 @@ const ID_TRIG_ADD: u16 = 313;
 const ID_TRIG_UPDATE: u16 = 314;
 const ID_TRIG_MONTH: u16 = 315;
 const ID_TRIG_ALL_MONTHS: u16 = 316;
+const ID_TRIG_CUSTOM: u16 = 317;
 const ID_ACT_LIST: u16 = 320;
 const ID_ACT_DELETE: u16 = 321;
 const ID_ACT_BROWSE: u16 = 322;
 const ID_ACT_ADD: u16 = 323;
 const ID_ACT_UPDATE: u16 = 324;
 const ID_LIMIT: u16 = 330;
+
+/// Logs offered in the event trigger's list; any other name can be typed.
+const EVENT_LOGS: [&str; 5] = [
+    "System",
+    "Application",
+    "Security",
+    "Setup",
+    "Microsoft-Windows-TaskScheduler/Operational",
+];
 
 const PAGES: [&str; 4] = ["General", "Triggers", "Actions", "Settings"];
 
@@ -64,12 +74,17 @@ enum Row {
     Weeks,
     Weekdays,
     Months,
+    Event,
+    EventFilter,
+    EventQuery,
+    Idle,
 }
 
 impl Row {
-    /// Whether this trigger type uses the inputs.
-    fn used_by(self, kind: TriggerKind) -> bool {
-        use TriggerKind::{Daily, MonthlyDate, MonthlyWeekday, Weekly};
+    /// Whether this trigger type uses the inputs. `custom` is the "Custom
+    /// query" box of the event type.
+    fn used_by(self, kind: TriggerKind, custom: bool) -> bool {
+        use TriggerKind::{Daily, Event, Idle, MonthlyDate, MonthlyWeekday, Weekly};
         match self {
             Row::Start => kind.has_start(),
             Row::Every => matches!(kind, Daily | Weekly),
@@ -77,6 +92,10 @@ impl Row {
             Row::Weeks => kind == MonthlyWeekday,
             Row::Weekdays => matches!(kind, Weekly | MonthlyWeekday),
             Row::Months => matches!(kind, MonthlyDate | MonthlyWeekday),
+            Row::Event => kind == Event,
+            Row::EventFilter => kind == Event && !custom,
+            Row::EventQuery => kind == Event && custom,
+            Row::Idle => kind == Idle,
         }
     }
 }
@@ -107,6 +126,11 @@ struct Dlg {
     trig_weeks: [HWND; 5],
     trig_months: [HWND; 12],
     trig_all_months: HWND,
+    trig_custom: HWND,
+    trig_log: HWND,
+    trig_source: HWND,
+    trig_event_id: HWND,
+    trig_query: HWND,
     /// The inputs that come and go with the trigger type.
     trig_rows: Vec<(HWND, Row)>,
     // Actions
@@ -729,6 +753,65 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
         let trig_all_months = b.check("All", x0 + 484, gy + 154, 60, ID_TRIG_ALL_MONTHS);
         set_checked(trig_all_months, true);
         trig_rows.push((trig_all_months, Row::Months));
+        let trig_custom = b.check("Custom query (XML)", x0 + 100, gy + 58, 200, ID_TRIG_CUSTOM);
+        trig_rows.push((trig_custom, Row::Event));
+        trig_rows.push((b.label("Log:", x0 + 16, gy + 92, 80), Row::EventFilter));
+        let trig_log = b.make(
+            WINDOW_EX_STYLE::default(),
+            WC_COMBOBOXW,
+            "",
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            x0 + 100,
+            gy + 90,
+            fw - 116,
+            200,
+            0,
+        );
+        for log in EVENT_LOGS {
+            let t = wide(log);
+            SendMessageW(
+                trig_log,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(t.as_ptr() as isize)),
+            );
+        }
+        set_text(trig_log, EVENT_LOGS[0]);
+        trig_rows.push((trig_log, Row::EventFilter));
+        trig_rows.push((b.label("Source:", x0 + 16, gy + 124, 80), Row::EventFilter));
+        let trig_source = b.edit(x0 + 100, gy + 122, fw - 116, 0);
+        trig_rows.push((trig_source, Row::EventFilter));
+        trig_rows.push((
+            b.label("Event ID:", x0 + 16, gy + 156, 80),
+            Row::EventFilter,
+        ));
+        let trig_event_id = b.edit(x0 + 100, gy + 154, 80, ES_NUMBER as u32);
+        trig_rows.push((trig_event_id, Row::EventFilter));
+        trig_rows.push((b.label("Query:", x0 + 16, gy + 90, 80), Row::EventQuery));
+        let trig_query = b.make(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            "",
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32,
+            x0 + 100,
+            gy + 90,
+            fw - 116,
+            120,
+            0,
+        );
+        // The default limit is 30,000 characters; event queries can be longer.
+        SendMessageW(trig_query, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
+        fit_scrollbar(trig_query);
+        trig_rows.push((trig_query, Row::EventQuery));
+        trig_rows.push((
+            b.label(
+                "Starts when Windows finds the computer idle: no input and little activity.",
+                x0 + 16,
+                gy + 60,
+                fw - 32,
+            ),
+            Row::Idle,
+        ));
         b.button(
             "Update selected",
             x0 + fw - 276,
@@ -863,6 +946,11 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 trig_weeks,
                 trig_months,
                 trig_all_months,
+                trig_custom,
+                trig_log,
+                trig_source,
+                trig_event_id,
+                trig_query,
                 trig_rows,
                 act_list,
                 act_path,
@@ -971,14 +1059,59 @@ fn on_kind_changed() {
                 "days"
             },
         );
+        let custom = checked(d.trig_custom);
         for (h, row) in &d.trig_rows {
-            let show = if row.used_by(kind) { SW_SHOW } else { SW_HIDE };
+            let show = if row.used_by(kind, custom) {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            };
             // SAFETY: ShowWindow takes a handle and a flag; a stale handle only fails.
             unsafe {
                 let _ = ShowWindow(*h, show);
             }
         }
     });
+}
+
+/// The simple event fields.
+fn event_filter(d: &Dlg) -> EventFilter {
+    EventFilter {
+        log: text(d.trig_log),
+        source: text(d.trig_source),
+        id: text(d.trig_event_id),
+    }
+}
+
+/// Shows an event query in the simple fields if they can hold all of it,
+/// and as a custom query if not.
+fn show_query(d: &Dlg, query: &str) {
+    set_text(
+        d.trig_query,
+        &query.replace("\r\n", "\n").replace('\n', "\r\n"),
+    );
+    let simple = EventFilter::from_query(query);
+    set_checked(d.trig_custom, simple.is_none());
+    if let Some(f) = simple {
+        set_text(d.trig_log, &f.log);
+        set_text(d.trig_source, &f.source);
+        set_text(d.trig_event_id, &f.id);
+    }
+}
+
+/// "Custom query" was ticked: start from what the simple fields say. Or it
+/// was unticked: go back to them, filled in from the query where possible.
+fn on_custom_clicked() {
+    with_dlg(|d| {
+        if checked(d.trig_custom) {
+            if let Ok(q) = event_filter(d).to_query() {
+                set_text(d.trig_query, &q);
+            }
+        } else if EventFilter::from_query(&text(d.trig_query)).is_some() {
+            show_query(d, &text(d.trig_query));
+        }
+    });
+    on_kind_changed();
 }
 
 /// Keeps the month boxes and their "All" box in step.
@@ -1042,9 +1175,17 @@ fn set_picker(h: HWND, st: &SYSTEMTIME) {
 fn trigger_fields() -> Option<Trigger> {
     let kind = selected_kind();
     let t = with_dlg(|d| {
+        let query = if kind != TriggerKind::Event {
+            String::new()
+        } else if checked(d.trig_custom) {
+            text(d.trig_query).trim().to_string()
+        } else {
+            event_filter(d).to_query()?
+        };
         let (date, time) = (picker_time(d.trig_date), picker_time(d.trig_time));
-        Trigger {
+        Ok::<_, &'static str>(Trigger {
             kind,
+            query,
             start: format!(
                 "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
                 date.wYear, date.wMonth, date.wDay, time.wHour, time.wMinute, time.wSecond
@@ -1055,13 +1196,15 @@ fn trigger_fields() -> Option<Trigger> {
             days_of_month: parse_month_days(&text(d.trig_month_days)).unwrap_or(0),
             weeks: mask(&d.trig_weeks),
             months: mask(&d.trig_months),
-        }
+        })
     })?;
-    if let Some(p) = t.problem() {
-        message(p, MB_ICONWARNING);
-        return None;
+    match t.and_then(|t| t.problem().map_or(Ok(t), Err)) {
+        Ok(t) => Some(t),
+        Err(p) => {
+            message(p, MB_ICONWARNING);
+            None
+        }
     }
-    Some(t)
 }
 
 fn add_or_update_trigger(update: bool) {
@@ -1122,7 +1265,10 @@ fn on_trigger_selected() {
         if t.kind == TriggerKind::MonthlyWeekday {
             set_mask(&d.trig_weeks, t.weeks);
         }
-        if Row::Months.used_by(t.kind) {
+        if t.kind == TriggerKind::Event {
+            show_query(d, &t.query);
+        }
+        if Row::Months.used_by(t.kind, false) {
             set_mask(&d.trig_months, t.months);
             set_checked(d.trig_all_months, t.months == ALL_MONTHS);
         }
@@ -1334,17 +1480,17 @@ pub fn on_saved(result: &Result<String, String>) {
 
 /// Esc pressed anywhere in the dialog: close it, unless a drop-down list is
 /// open (then Esc just closes the list). Returns whether it was handled.
-/// Tab and Shift+Tab move out of the multi-line Description box like out of
-/// any other field (a multi-line edit would otherwise keep the focus and
+/// Tab and Shift+Tab move out of the multi-line boxes like out of any other
+/// field (a multi-line edit would otherwise keep the focus and
 /// trap keyboard users). Ctrl+Tab still types a tab character.
 pub fn handle_tab(msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN || msg.wParam.0 != usize::from(VK_TAB.0) {
         return false;
     }
-    let Some((dlg, desc)) = with_dlg(|d| (d.hwnd, d.description)) else {
+    let Some((dlg, multiline)) = with_dlg(|d| (d.hwnd, [d.description, d.trig_query])) else {
         return false;
     };
-    if msg.hwnd != desc {
+    if !multiline.contains(&msg.hwnd) {
         return false;
     }
     // SAFETY: plain key-state and window queries, and SetFocus on a control
@@ -1354,7 +1500,7 @@ pub fn handle_tab(msg: &MSG) -> bool {
             return false;
         }
         let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
-        if let Ok(next) = GetNextDlgTabItem(dlg, Some(desc), back) {
+        if let Ok(next) = GetNextDlgTabItem(dlg, Some(msg.hwnd), back) {
             let _ = SetFocus(Some(next));
         }
     }
@@ -1371,13 +1517,16 @@ pub fn handle_escape(msg: &MSG) -> bool {
     if !inside {
         return false; // e.g. a date picker's calendar popup
     }
-    let (kind, date) = with_dlg(|d| (d.trig_kind, d.trig_date)).unwrap_or_default();
+    let (kind, log, date) =
+        with_dlg(|d| (d.trig_kind, d.trig_log, d.trig_date)).unwrap_or_default();
     // An open drop-down list or calendar closes first; the dialog stays.
     // The date picker keeps the keyboard focus while its calendar is open.
     // SAFETY: CB_GETDROPPEDSTATE and DTM_GETMONTHCAL carry no pointers.
     let (list_open, calendar_open) = unsafe {
         (
-            SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0,
+            [kind, log]
+                .iter()
+                .any(|h| SendMessageW(*h, CB_GETDROPPEDSTATE, None, None).0 != 0),
             SendMessageW(date, DTM_GETMONTHCAL, None, None).0 != 0,
         )
     };
@@ -1470,6 +1619,7 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_TRIG_DELETE => delete_selected(true),
                     ID_TRIG_KIND if code == CBN_SELCHANGE => on_kind_changed(),
                     ID_TRIG_MONTH => on_month_clicked(false),
+                    ID_TRIG_CUSTOM => on_custom_clicked(),
                     ID_TRIG_ALL_MONTHS => on_month_clicked(true),
                     ID_ACT_DELETE => delete_selected(false),
                     ID_ACT_ADD => add_or_update_action(false),
@@ -1478,7 +1628,7 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_LIMIT => {
                         with_dlg(|d| EnableWindow(d.limit_hours, checked(d.limit)));
                     }
-                    // The Description box (the only multi-line edit). Not
+                    // The multi-line boxes, Description and event query. Not
                     // through `with_dlg`: code that holds it sets edit text.
                     _ if code == EN_CHANGE => {
                         let edit = HWND(lparam.0 as _);

@@ -3,7 +3,7 @@
 //! The dialog edits a plain [`TaskSpec`]; only the worker thread touches COM.
 //! Saving an existing task starts from its current definition and changes
 //! only what the dialog shows, so settings the dialog doesn't know about
-//! (repetition, event triggers, network conditions, ...) are kept.
+//! (repetition, delays, network conditions, ...) are kept.
 
 use windows::Win32::Foundation::{VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::TaskScheduler::*;
@@ -25,10 +25,12 @@ pub enum TriggerKind {
     MonthlyWeekday,
     Logon,
     Startup,
+    Event,
+    Idle,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 7] = [
+    pub const ALL: [TriggerKind; 9] = [
         TriggerKind::OneTime,
         TriggerKind::Daily,
         TriggerKind::Weekly,
@@ -36,6 +38,8 @@ impl TriggerKind {
         TriggerKind::MonthlyWeekday,
         TriggerKind::Logon,
         TriggerKind::Startup,
+        TriggerKind::Event,
+        TriggerKind::Idle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -47,11 +51,16 @@ impl TriggerKind {
             TriggerKind::MonthlyWeekday => "Monthly by weekday",
             TriggerKind::Logon => "At log on",
             TriggerKind::Startup => "At startup",
+            TriggerKind::Event => "On an event",
+            TriggerKind::Idle => "On idle",
         }
     }
 
     pub fn has_start(self) -> bool {
-        !matches!(self, TriggerKind::Logon | TriggerKind::Startup)
+        !matches!(
+            self,
+            TriggerKind::Logon | TriggerKind::Startup | TriggerKind::Event | TriggerKind::Idle
+        )
     }
 }
 
@@ -83,6 +92,8 @@ pub struct Trigger {
     pub weeks: i16,
     /// Both monthly types: bits in the order of [`MONTHS`].
     pub months: i16,
+    /// On an event: the event query, as XML.
+    pub query: String,
 }
 
 impl Trigger {
@@ -107,6 +118,8 @@ impl Trigger {
             Some("Pick at least one month.")
         } else if self.kind == TriggerKind::MonthlyDate && !self.has_real_date() {
             Some("None of the chosen months has that many days.")
+        } else if self.kind == TriggerKind::Event && self.query.trim().is_empty() {
+            Some("Enter the event query.")
         } else {
             None
         }
@@ -138,6 +151,7 @@ impl Trigger {
                         && self.days_of_week == other.days_of_week
                         && self.months == other.months
                 }
+                TriggerKind::Event => tidy_xml(&self.query) == tidy_xml(&other.query),
                 _ => true,
             }
     }
@@ -149,7 +163,7 @@ pub struct ExistingTrigger {
     pub index: i32,
     summary: String,
     enabled: bool,
-    /// `None` for types the dialog can't edit (on an event, on idle, ...).
+    /// `None` for types the dialog can't edit (at task creation, on a session change, ...).
     fields: Option<Trigger>,
     /// Whether `fields` was changed; if not, saving leaves it alone.
     edited: bool,
@@ -392,6 +406,105 @@ pub fn parse_month_days(s: &str) -> Option<u32> {
     Some(mask)
 }
 
+/// The simple form of an event query: one log, and a source, an event ID or
+/// both. This is what taskschd.msc calls "Basic".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventFilter {
+    pub log: String,
+    pub source: String,
+    pub id: String,
+}
+
+impl EventFilter {
+    /// The event query for this filter, or what is wrong with it.
+    pub fn to_query(&self) -> std::result::Result<String, &'static str> {
+        let (log, source, id) = (self.log.trim(), self.source.trim(), self.id.trim());
+        if log.is_empty() {
+            return Err("Enter the event log, for example System.");
+        }
+        if source.is_empty() && id.is_empty() {
+            return Err(
+                "Enter a source, an event ID or both. To react to every event in \
+                        the log, use a custom query.",
+            );
+        }
+        if source.contains('\'') {
+            return Err("The source can't contain an apostrophe. Use a custom query instead.");
+        }
+        let mut tests = Vec::new();
+        if !source.is_empty() {
+            tests.push(format!("Provider[@Name='{}']", escape_xml(source)));
+        }
+        if !id.is_empty() {
+            let id: u16 = id
+                .parse()
+                .map_err(|_| "The event ID must be a number from 0 to 65535.")?;
+            tests.push(format!("EventID={id}"));
+        }
+        let (log, tests) = (escape_xml(log), tests.join(" and "));
+        Ok(format!(
+            "<QueryList><Query Id=\"0\" Path=\"{log}\">\
+             <Select Path=\"{log}\">*[System[{tests}]]</Select></Query></QueryList>"
+        ))
+    }
+
+    /// Reads a query back, or `None` if it says anything this form can't.
+    pub fn from_query(query: &str) -> Option<EventFilter> {
+        let between = |start: &str, end: &str| {
+            let from = query.find(start)? + start.len();
+            let len = query[from..].find(end)?;
+            Some(unescape_xml(&query[from..from + len]))
+        };
+        let digits = between("EventID=", "]").unwrap_or_default();
+        let f = EventFilter {
+            log: between("<Select Path=\"", "\"")?,
+            source: between("Provider[@Name='", "'").unwrap_or_default(),
+            id: digits,
+        };
+        // Whatever was missed above makes the rebuilt query differ.
+        (tidy_xml(&f.to_query().ok()?) == tidy_xml(query)).then_some(f)
+    }
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+/// XML without the white space around its tags, to compare two queries.
+fn tidy_xml(s: &str) -> String {
+    s.split('<')
+        .map(|part| match part.split_once('>') {
+            Some((tag, text)) => format!("{}>{}", tag.trim(), text.trim()),
+            None => part.trim().to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("<")
+}
+
+fn describe_event(query: &str) -> String {
+    let Some(f) = EventFilter::from_query(query) else {
+        return "On an event (custom query)".into();
+    };
+    let mut s = format!("On an event in {}", f.log);
+    if !f.source.is_empty() {
+        s.push_str(&format!(", source {}", f.source));
+    }
+    if !f.id.is_empty() {
+        s.push_str(&format!(", ID {}", f.id));
+    }
+    s
+}
+
 fn describe(t: &Trigger) -> String {
     let at = t
         .start
@@ -423,6 +536,8 @@ fn describe(t: &Trigger) -> String {
         }
         TriggerKind::Logon => "At log on".into(),
         TriggerKind::Startup => "At startup".into(),
+        TriggerKind::Event => describe_event(&t.query),
+        TriggerKind::Idle => "On idle".into(),
     }
 }
 
@@ -441,6 +556,8 @@ fn read_trigger(t: &ITrigger) -> Option<Trigger> {
             TASK_TRIGGER_MONTHLYDOW => TriggerKind::MonthlyWeekday,
             TASK_TRIGGER_LOGON => TriggerKind::Logon,
             TASK_TRIGGER_BOOT => TriggerKind::Startup,
+            TASK_TRIGGER_EVENT => TriggerKind::Event,
+            TASK_TRIGGER_IDLE => TriggerKind::Idle,
             _ => return None,
         };
         let start = if kind.has_start() {
@@ -483,6 +600,10 @@ fn read_trigger(t: &ITrigger) -> Option<Trigger> {
                 m.DaysOfWeek(&raw mut f.days_of_week).ok()?;
                 m.MonthsOfYear(&raw mut f.months).ok()?;
             }
+            TriggerKind::Event => {
+                let e = t.cast::<IEventTrigger>().ok()?;
+                f.query = get_bstr(|p| e.Subscription(p));
+            }
             _ => {}
         }
         Some(f)
@@ -512,8 +633,6 @@ fn existing_trigger(index: i32, t: &ITrigger) -> ExistingTrigger {
             (TASK_TRIGGER_MONTHLY | TASK_TRIGGER_MONTHLYDOW, _) => {
                 format!("Monthly, from {}", start.replace('T', " "))
             }
-            (TASK_TRIGGER_EVENT, _) => "On an event".into(),
-            (TASK_TRIGGER_IDLE, _) => "On idle".into(),
             (TASK_TRIGGER_REGISTRATION, _) => "At task creation/modification".into(),
             (TASK_TRIGGER_SESSION_STATE_CHANGE, _) => {
                 "On session connect/disconnect/lock/unlock".into()
@@ -574,6 +693,9 @@ fn write_trigger(trig: &ITrigger, t: &Trigger, utc: bool) -> Result<()> {
                 m.SetDaysOfWeek(t.days_of_week)?;
                 m.SetMonthsOfYear(t.months)?;
             }
+            TriggerKind::Event => trig
+                .cast::<IEventTrigger>()?
+                .SetSubscription(&BSTR::from(t.query.as_str()))?,
             _ => {}
         }
     }
@@ -589,6 +711,8 @@ fn create_trigger(tc: &ITriggerCollection, t: &Trigger, utc: bool, user: &str) -
         TriggerKind::MonthlyWeekday => TASK_TRIGGER_MONTHLYDOW,
         TriggerKind::Logon => TASK_TRIGGER_LOGON,
         TriggerKind::Startup => TASK_TRIGGER_BOOT,
+        TriggerKind::Event => TASK_TRIGGER_EVENT,
+        TriggerKind::Idle => TASK_TRIGGER_IDLE,
     };
     // SAFETY: COM calls on a live collection and the trigger it returned, with owned BSTR arguments; cast() checks the interface.
     unsafe {
@@ -604,7 +728,7 @@ fn create_trigger(tc: &ITriggerCollection, t: &Trigger, utc: bool, user: &str) -
 }
 
 /// The random delay of a trigger with a start time, or the fixed delay of
-/// an "at log on" or "at startup" trigger.
+/// an "at log on", "at startup" or "on an event" trigger.
 fn delay(t: &ITrigger) -> String {
     // SAFETY: COM getters on interfaces that cast() checked; get_bstr's out-param outlives each call.
     unsafe {
@@ -619,6 +743,8 @@ fn delay(t: &ITrigger) -> String {
         } else if let Ok(t) = t.cast::<IMonthlyDOWTrigger>() {
             get_bstr(|p| t.RandomDelay(p))
         } else if let Ok(t) = t.cast::<ILogonTrigger>() {
+            get_bstr(|p| t.Delay(p))
+        } else if let Ok(t) = t.cast::<IEventTrigger>() {
             get_bstr(|p| t.Delay(p))
         } else if let Ok(t) = t.cast::<IBootTrigger>() {
             get_bstr(|p| t.Delay(p))
@@ -671,6 +797,8 @@ fn copy_hidden_settings(from: &ITrigger, to: &ITrigger, same_delay: bool) -> Res
             } else if let Ok(t) = to.cast::<IMonthlyDOWTrigger>() {
                 t.SetRandomDelay(&d)?;
             } else if let Ok(t) = to.cast::<ILogonTrigger>() {
+                t.SetDelay(&d)?;
+            } else if let Ok(t) = to.cast::<IEventTrigger>() {
                 t.SetDelay(&d)?;
             } else if let Ok(t) = to.cast::<IBootTrigger>() {
                 t.SetDelay(&d)?;
@@ -1202,6 +1330,110 @@ mod tests {
         has(&xml, "<December/>");
     }
 
+    fn filter(log: &str, source: &str, id: &str) -> EventFilter {
+        EventFilter {
+            log: log.into(),
+            source: source.into(),
+            id: id.into(),
+        }
+    }
+
+    #[test]
+    fn event_filters() {
+        for f in [
+            filter("System", "EventLog", "6005"),
+            filter("System", "", "0"),
+            filter("A & B/<Operational>", "My \"Source\"", ""),
+        ] {
+            assert_eq!(EventFilter::from_query(&f.to_query().unwrap()), Some(f));
+        }
+        for bad in [
+            filter("", "x", "1"),
+            filter("System", "", ""),
+            filter("System", "", "x"),
+            filter("System", "", "65536"),
+            filter("System", "it's", ""),
+        ] {
+            assert!(bad.to_query().is_err(), "{bad:?}");
+        }
+        // As taskschd.msc writes it, with other white space.
+        let spaced = "<QueryList>\r\n  <Query Id=\"0\" Path=\"System\">\r\n    <Select Path=\"System\">\
+            *[System[Provider[@Name='EventLog'] and EventID=6005]]</Select>\n  </Query>\n</QueryList>";
+        let f = filter("System", "EventLog", "6005");
+        assert_eq!(EventFilter::from_query(spaced), Some(f));
+        assert_eq!(
+            describe_event(spaced),
+            "On an event in System, source EventLog, ID 6005"
+        );
+        // Anything more is a custom query, never silently simplified.
+        for custom in [
+            spaced.replace("EventID=6005", "(EventID=1 or EventID=2)"),
+            spaced.replace("EventID=6005", "EventID=6005 and Level=2"),
+            spaced.replace("</Query>", "<Suppress Path=\"System\">*</Suppress></Query>"),
+            spaced.replace(
+                "*[System[Provider[@Name='EventLog'] and EventID=6005]]",
+                "*",
+            ),
+            "junk".into(),
+        ] {
+            assert_eq!(EventFilter::from_query(&custom), None, "{custom}");
+            assert_eq!(describe_event(&custom), "On an event (custom query)");
+        }
+    }
+
+    fn on_event(query: &str) -> Trigger {
+        Trigger {
+            query: query.into(),
+            ..fields(TriggerKind::Event, "", 1, 0)
+        }
+    }
+
+    #[test]
+    fn edit_event_trigger() {
+        let old = filter("System", "EventLog", "6005").to_query().unwrap();
+        let t = format!(
+            "<EventTrigger>{HIDDEN}<Subscription>{}</Subscription><Delay>PT2M</Delay>\
+             <ValueQueries><Value name=\"id\">Event/System/EventRecordID</Value></ValueQueries>\
+             </EventTrigger>",
+            escape_xml(&old)
+        );
+        let new = filter("Application", "", "1000").to_query().unwrap();
+        let xml = edit_triggers(&t, |v| {
+            assert_eq!(v[0].fields().unwrap().kind, TriggerKind::Event);
+            assert_eq!(
+                v[0].summary(),
+                "On an event in System, source EventLog, ID 6005"
+            );
+            assert!(v[0].update(on_event(&new)));
+        });
+        has(&xml, HIDDEN);
+        has(&xml, "<Delay>PT2M</Delay>");
+        has(&xml, "Event/System/EventRecordID");
+        has(&xml, "*[System[EventID=1000]]");
+        assert!(!xml.contains("6005"), "{xml}");
+        // To another type without a start time: the delay stays.
+        let xml = edit_triggers(&t, |v| {
+            assert!(v[0].update(fields(TriggerKind::Startup, "", 1, 0)));
+        });
+        has(&xml, "<BootTrigger>");
+        has(&xml, "<Delay>PT2M</Delay>");
+        assert!(!xml.contains("<EventTrigger"), "{xml}");
+    }
+
+    #[test]
+    fn new_event_and_idle_triggers() {
+        let q = filter("System", "", "7").to_query().unwrap();
+        let xml = edit_triggers("<BootTrigger><Enabled>false</Enabled></BootTrigger>", |v| {
+            assert!(v[0].update(fields(TriggerKind::Idle, "", 1, 0)));
+            assert_eq!(v[0].summary(), "On idle (disabled)");
+            v.push(TriggerSpec::New(on_event(&q)));
+        });
+        has(&xml, "<IdleTrigger><Enabled>false</Enabled></IdleTrigger>");
+        has(&xml, "<EventTrigger>");
+        has(&xml, "EventID=7");
+        assert!(!xml.contains("<BootTrigger"), "{xml}");
+    }
+
     fn has(xml: &str, part: &str) {
         assert!(
             xml.contains(&part.replace(char::is_whitespace, "")),
@@ -1281,7 +1513,7 @@ mod tests {
     #[test]
     fn unchanged_and_uneditable_triggers_stay() {
         let t = "<LogonTrigger><UserId>someone-else</UserId></LogonTrigger>\
-                 <IdleTrigger/><BootTrigger/>";
+                 <RegistrationTrigger/><BootTrigger/>";
         let xml = edit_triggers(t, |v| {
             // Pressing Update without a change must not reset the user.
             assert!(v[0].update(fields(TriggerKind::Logon, "2027-01-01T00:00:00", 5, 3)));
@@ -1291,7 +1523,7 @@ mod tests {
             v.remove(2);
         });
         has(&xml, "<UserId>someone-else</UserId>");
-        has(&xml, "<IdleTrigger");
+        has(&xml, "<RegistrationTrigger");
         assert!(!xml.contains("<BootTrigger"), "{xml}");
     }
 }
