@@ -20,8 +20,8 @@ pub enum LogonMode {
     LoggedOn,
     /// Also in the background, with a password that Windows stores.
     StoredPassword,
-    /// Also in the background, with no password: no network, no encrypted
-    /// files.
+    /// Also in the background, with no password stored: no network, no
+    /// encrypted files.
     NoPassword,
 }
 
@@ -38,7 +38,9 @@ impl LogonMode {
             LogonMode::StoredPassword => {
                 "Whether the user is logged on or not, with a stored password"
             }
-            LogonMode::NoPassword => "Whether the user is logged on or not, without a password",
+            LogonMode::NoPassword => {
+                "Whether the user is logged on or not, without storing a password"
+            }
         }
     }
 
@@ -93,12 +95,15 @@ pub struct RunAs {
     /// What the task had when it was opened, `None` for a new task. Left
     /// alone on saving unless the dialog changed it.
     loaded: Option<(String, LogonMode, AccountKind)>,
+    /// The account tasksched itself runs under.
+    me: String,
 }
 
 impl RunAs {
     /// A new task: the current user, only while logged on.
     pub fn new(user: String) -> Self {
         Self {
+            me: user.clone(),
             user,
             mode: LogonMode::LoggedOn,
             password: Password::default(),
@@ -106,7 +111,7 @@ impl RunAs {
         }
     }
 
-    pub fn existing(user: String, logon: TASK_LOGON_TYPE, group: bool) -> Self {
+    pub fn existing(user: String, logon: TASK_LOGON_TYPE, group: bool, me: String) -> Self {
         let mode = LogonMode::from_logon_type(logon);
         let kind = if group {
             AccountKind::Group
@@ -120,6 +125,7 @@ impl RunAs {
             user,
             mode,
             password: Password::default(),
+            me,
         }
     }
 
@@ -142,12 +148,26 @@ impl RunAs {
         }
     }
 
-    /// Whether Windows needs the account's password to save the task.
+    /// Whether this is the account tasksched runs under, also when typed
+    /// without the PC or domain name.
+    fn is_me(&self) -> bool {
+        let user = self.user.trim();
+        let user = user.strip_prefix(".\\").unwrap_or(user);
+        let bare = self.me.rsplit('\\').next().unwrap_or_default();
+        same_name(user, &self.me) || same_name(user, bare)
+    }
+
+    /// Whether Windows needs the account's password to save the task: to
+    /// store it, or, for someone else's account, to check it once.
     /// Managed service accounts (`DOMAIN\name$`) log on with a password that
     /// Windows manages itself.
     pub fn needs_password(&self) -> bool {
         self.kind() == AccountKind::User
-            && self.mode == LogonMode::StoredPassword
+            && match self.mode {
+                LogonMode::LoggedOn => false,
+                LogonMode::StoredPassword => true,
+                LogonMode::NoPassword => !self.is_me(),
+            }
             && !self.user.trim().ends_with('$')
     }
 
@@ -168,6 +188,10 @@ impl RunAs {
                 LogonMode::StoredPassword => {
                     "Runs in the background, so the program can't show windows. Windows stores \
                      the password."
+                }
+                LogonMode::NoPassword if self.needs_password() => {
+                    "Runs in the background: no windows, no network, no encrypted files. \
+                     Windows checks the password now and doesn't keep it."
                 }
                 LogonMode::NoPassword => {
                     "Runs in the background, so the program can't show windows. It also can't \
@@ -339,7 +363,14 @@ mod tests {
         let mut r = RunAs::new("PC\\bob".into());
         assert!(!r.needs_password());
         r.mode = LogonMode::NoPassword;
-        assert!(!r.needs_password());
+        for me in ["PC\\bob", "BOB", ".\\bob"] {
+            r.user = me.into();
+            assert!(!r.needs_password(), "{me}");
+        }
+        for other in ["PC\\alice", "alice", "OTHER\\bob"] {
+            r.user = other.into();
+            assert!(r.needs_password(), "{other}");
+        }
         r.mode = LogonMode::StoredPassword;
         assert!(r.needs_password());
         r.user = "SYSTEM".into();
@@ -350,13 +381,18 @@ mod tests {
 
     #[test]
     fn untouched_account_is_left_alone() {
-        let mut r = RunAs::existing("PC\\bob".into(), TASK_LOGON_PASSWORD, false);
+        let mut r = RunAs::existing(
+            "PC\\bob".into(),
+            TASK_LOGON_PASSWORD,
+            false,
+            "PC\\me".into(),
+        );
         assert!(!r.changed() && r.needs_password());
         r.user = "pc\\BOB".into();
         assert!(!r.changed());
         r.mode = LogonMode::NoPassword;
         assert!(r.changed());
-        let mut g = RunAs::existing("Users".into(), TASK_LOGON_GROUP, true);
+        let mut g = RunAs::existing("Users".into(), TASK_LOGON_GROUP, true, "PC\\me".into());
         assert!(!g.changed() && g.kind() == AccountKind::Group);
         g.user = "SYSTEM".into();
         assert!(g.changed() && g.kind() == AccountKind::Service);
@@ -370,7 +406,7 @@ mod tests {
         assert_eq!(r.logon_trigger_user("PC\\me"), "PC\\me");
         r.user = "SYSTEM".into();
         assert_eq!(r.logon_trigger_user("PC\\me"), "PC\\me");
-        let g = RunAs::existing("Users".into(), TASK_LOGON_GROUP, true);
+        let g = RunAs::existing("Users".into(), TASK_LOGON_GROUP, true, "PC\\me".into());
         assert_eq!(g.logon_trigger_user("PC\\me"), "");
     }
 

@@ -614,7 +614,7 @@ fn get_definition(svc: &ITaskService, path: &str) -> Result<ITaskDefinition> {
 pub fn load(svc: &ITaskService, path: &str) -> Result<TaskSpec> {
     let def = get_definition(svc, path)?;
     let (folder, name) = split_path(path);
-    spec_from_definition(&def, Some(path), folder, name)
+    spec_from_definition(&def, Some(path), folder, name, current_user(svc))
 }
 
 /// Builds a task from an exported XML file, the way taskschd.msc's
@@ -637,7 +637,7 @@ pub fn import(svc: &ITaskService, folder: &str, name: &str, xml: &str) -> Result
         }
         let mut text = BSTR::new();
         def.XmlText(&raw mut text)?;
-        let mut spec = spec_from_definition(&def, None, folder, name)?;
+        let mut spec = spec_from_definition(&def, None, folder, name, current_user(svc))?;
         spec.import_xml = Some(text.display().to_string());
         Ok(spec)
     }
@@ -648,6 +648,7 @@ fn spec_from_definition(
     path: Option<&str>,
     folder: &str,
     name: &str,
+    me: String,
 ) -> Result<TaskSpec> {
     // SAFETY: COM getters on a live ITaskDefinition; every out-param is a local that outlives its call, and cast() checks each interface.
     unsafe {
@@ -709,7 +710,7 @@ fn spec_from_definition(
             folder: folder.to_string(),
             name: name.to_string(),
             description: get_bstr(|p| reg.Description(p)),
-            run_as: RunAs::existing(user, logon, group),
+            run_as: RunAs::existing(user, logon, group, me),
             enabled: get_bool(|p| st.Enabled(p)),
             highest: level == TASK_RUNLEVEL_HIGHEST,
             hidden: get_bool(|p| st.Hidden(p)),

@@ -159,6 +159,36 @@ fn run_as() {
         }
         Err(e) => check("another user, with password", false, e),
     }
+    // Backup Operators may start background tasks, so now it must run.
+    let added = std::process::Command::new("net")
+        .args(["localgroup", "Backup Operators", &user, "/add"])
+        .status()
+        .is_ok_and(|s| s.success());
+    check("the account gets the batch right", added, String::new());
+    for (what, mode, name) in [
+        (
+            "stored password, allowed",
+            LogonMode::StoredPassword,
+            user.clone(),
+        ),
+        (
+            "password not stored, allowed",
+            LogonMode::NoPassword,
+            format!(".\\{user}"),
+        ),
+    ] {
+        match try_as(&name, mode, &password) {
+            Ok(s) => {
+                let got = run(&svc);
+                check(
+                    what,
+                    got.ends_with(&format!("\\{}", user.to_lowercase())) && s.warning.is_none(),
+                    format!("{got}, warning: {}", s.warning.is_some()),
+                );
+            }
+            Err(e) => check(what, false, e),
+        }
+    }
     let e = try_as(&user, LogonMode::StoredPassword, "wrong-Password-1");
     check(
         "wrong password is refused",
@@ -203,18 +233,6 @@ fn run_as() {
             );
         }
         Err(e) => check("own account, no password", false, e),
-    }
-    match try_as(&format!(".\\{user}"), LogonMode::NoPassword, "") {
-        Ok(s) => {
-            let got = run(&svc);
-            let ran = got.ends_with(&format!("\\{}", user.to_lowercase()));
-            check(
-                "another user, no password",
-                ran != s.warning.is_some(),
-                format!("{got}, warning: {}", s.warning.is_some()),
-            );
-        }
-        Err(e) => check("another user, no password", false, e),
     }
     match try_as(&own, LogonMode::LoggedOn, "") {
         Ok(_) => check(
