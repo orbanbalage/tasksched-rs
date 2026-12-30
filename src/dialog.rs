@@ -700,7 +700,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             fw - 120,
         );
         trig_rows.extend([(trig_month_days, Row::MonthDays), (hint, Row::MonthDays)]);
-        trig_rows.push((b.label("On the:", x0 + 16, gy + 90, 80), Row::Weeks));
+        trig_rows.push((b.label("On the:", x0 + 16, gy + 92, 80), Row::Weeks));
         let mut trig_weeks = [HWND::default(); 5];
         for (i, w) in WEEKS.iter().enumerate() {
             trig_weeks[i] = b.check(w, x0 + 100 + (i as i32) * 76, gy + 92, 74, 0);
@@ -712,7 +712,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             trig_days[i] = b.check(d, x0 + 100 + (i as i32) * 64, gy + 122, 60, 0);
             trig_rows.push((trig_days[i], Row::Weekdays));
         }
-        trig_rows.push((b.label("Months:", x0 + 16, gy + 152, 80), Row::Months));
+        trig_rows.push((b.label("Months:", x0 + 16, gy + 154, 80), Row::Months));
         let mut trig_months = [HWND::default(); 12];
         for (i, m) in MONTHS.iter().enumerate() {
             let (col, row) = (i as i32 % 6, i as i32 / 6);
