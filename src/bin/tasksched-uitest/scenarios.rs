@@ -1783,8 +1783,9 @@ fn run_as(cx: &mut Ctx) -> Res {
         };
     }
 
-    // The sandbox and this account are gone after the run.
-    let (user, password) = ("uitest-user", "Uitest-throwaway-1");
+    // The sandbox and this account are gone after the run. At most 14
+    // characters, or `net user` stops to ask.
+    let (user, password) = ("uitest-user", "Tmp-Pass-2026!");
     let made = Command::new("net")
         .args(["user", user, password, "/add"])
         .output()
