@@ -26,7 +26,7 @@ pub struct Fixture {
 const XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Created by cargo uitest. Safe to delete.</Description></RegistrationInfo>
-  <Triggers><TimeTrigger><StartBoundary>2099-01-01T23:59:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+  <Triggers><TimeTrigger><Repetition><Interval>PT5M</Interval><Duration>PT1H</Duration></Repetition><StartBoundary>2099-01-01T23:59:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -99,6 +99,14 @@ impl Fixture {
     /// True if `name` is a task this test is allowed to change.
     pub fn owns(name: &str) -> bool {
         name == TASK || name == CREATED || name == IMPORTED
+    }
+
+    /// The test task's current XML, as the service has it.
+    pub fn task_xml(&self) -> Option<String> {
+        let folder = folder_obj(&connect().ok()?, &self.folder)?;
+        // SAFETY: `folder` is live and the BSTR outlives the call.
+        let xml = unsafe { folder.GetTask(&BSTR::from(TASK)).ok()?.Xml().ok()? };
+        Some(xml.display().to_string())
     }
 
     /// Whether a task with this name still exists in the test folder.

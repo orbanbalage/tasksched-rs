@@ -24,6 +24,8 @@ You get `target\release\tasksched.exe` (the window) and `target\release\tasksche
 
 Raise `version` in `Cargo.toml` and `Cargo.lock` and merge that to `main`. The Release workflow then tests, builds and publishes `tasksched.exe` as a GitHub release. Pull requests that change `Cargo.toml` do the same without publishing.
 
+Raise the version in the pull request itself: a new feature is a minor bump (0.1.0 to 0.2.0), a fix alone is a patch bump (0.2.0 to 0.2.1), and docs or tests alone need none.
+
 ## UI test (slow, opt-in)
 
 `cargo uitest` starts the real app and clicks through everything a user can click: every menu, every folder in the tree, both lists and their column headers, the History filter, the right-click menu, Run/End/Enable/Disable/Delete, and the Create Task and Properties dialogs (every tab, button, check box, trigger type, the date picker and Browse). Each screen gets automatic checks for cut-off text, overlapping controls, controls sticking out of their parent, scroll bars with nothing to scroll, label backgrounds that don't match, and leftover paint (after a repaint, a resize, or switching tabs). It also notices hangs, crashes and the keyboard focus getting lost or stuck.
