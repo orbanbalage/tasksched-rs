@@ -27,7 +27,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::definition::{ActionSpec, TaskSpec, Trigger, TriggerKind, TriggerSpec, WEEKDAYS};
+use crate::definition::{
+    ALL_MONTHS, ActionSpec, MONTHS, TaskSpec, Trigger, TriggerKind, TriggerSpec, WEEKDAYS, WEEKS,
+    month_days_text, parse_month_days,
+};
 use crate::util::wide;
 
 /// Hands the edited task to the worker thread to save.
@@ -41,6 +44,8 @@ const ID_TRIG_DELETE: u16 = 311;
 const ID_TRIG_KIND: u16 = 312;
 const ID_TRIG_ADD: u16 = 313;
 const ID_TRIG_UPDATE: u16 = 314;
+const ID_TRIG_MONTH: u16 = 315;
+const ID_TRIG_ALL_MONTHS: u16 = 316;
 const ID_ACT_LIST: u16 = 320;
 const ID_ACT_DELETE: u16 = 321;
 const ID_ACT_BROWSE: u16 = 322;
@@ -49,6 +54,32 @@ const ID_ACT_UPDATE: u16 = 324;
 const ID_LIMIT: u16 = 330;
 
 const PAGES: [&str; 4] = ["General", "Triggers", "Actions", "Settings"];
+
+/// A group of trigger inputs that is shown or hidden as one.
+#[derive(Clone, Copy)]
+enum Row {
+    Start,
+    Every,
+    MonthDays,
+    Weeks,
+    Weekdays,
+    Months,
+}
+
+impl Row {
+    /// Whether this trigger type uses the inputs.
+    fn used_by(self, kind: TriggerKind) -> bool {
+        use TriggerKind::{Daily, MonthlyDate, MonthlyWeekday, Weekly};
+        match self {
+            Row::Start => kind.has_start(),
+            Row::Every => matches!(kind, Daily | Weekly),
+            Row::MonthDays => kind == MonthlyDate,
+            Row::Weeks => kind == MonthlyWeekday,
+            Row::Weekdays => matches!(kind, Weekly | MonthlyWeekday),
+            Row::Months => matches!(kind, MonthlyDate | MonthlyWeekday),
+        }
+    }
+}
 
 struct Dlg {
     hwnd: HWND,
@@ -72,6 +103,12 @@ struct Dlg {
     trig_every: HWND,
     trig_unit: HWND,
     trig_days: [HWND; 7],
+    trig_month_days: HWND,
+    trig_weeks: [HWND; 5],
+    trig_months: [HWND; 12],
+    trig_all_months: HWND,
+    /// The inputs that come and go with the trigger type.
+    trig_rows: Vec<(HWND, Row)>,
     // Actions
     act_list: HWND,
     act_path: HWND,
@@ -586,9 +623,9 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
 
         // Triggers
         b.page = 1;
-        let trig_list = b.list(x0, y0, fw, 170, ID_TRIG_LIST, "Trigger");
-        b.button("Delete", x0 + fw - 100, y0 + 178, 100, ID_TRIG_DELETE);
-        let gy = y0 + 214;
+        let trig_list = b.list(x0, y0, fw, 130, ID_TRIG_LIST, "Trigger");
+        b.button("Delete", x0 + fw - 100, y0 + 138, 100, ID_TRIG_DELETE);
+        let gy = y0 + 174;
         b.make(
             WINDOW_EX_STYLE::default(),
             w!("BUTTON"),
@@ -597,7 +634,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             x0,
             gy,
             fw,
-            220,
+            260,
             0,
         );
         b.label("Begin:", x0 + 16, gy + 28, 80);
@@ -622,14 +659,16 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             );
         }
         SendMessageW(trig_kind, CB_SETCURSEL, Some(WPARAM(1)), None);
-        b.label("Start:", x0 + 16, gy + 64, 80);
+        // Only the rows that the chosen type uses are shown: `on_kind_changed`.
+        let mut trig_rows = Vec::new();
+        trig_rows.push((b.label("Start:", x0 + 16, gy + 60, 80), Row::Start));
         let trig_date = b.make(
             WINDOW_EX_STYLE::default(),
             DATETIMEPICK_CLASSW,
             "",
             WS_TABSTOP.0 | DTS_SHORTDATEFORMAT,
             x0 + 100,
-            gy + 62,
+            gy + 58,
             140,
             24,
             0,
@@ -640,27 +679,64 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             "",
             WS_TABSTOP.0 | DTS_TIMEFORMAT | DTS_UPDOWN,
             x0 + 250,
-            gy + 62,
+            gy + 58,
             110,
             24,
             0,
         );
-        b.label("Recur every:", x0 + 16, gy + 100, 80);
-        let trig_every = b.edit(x0 + 100, gy + 98, 60, ES_NUMBER as u32);
+        trig_rows.extend([(trig_date, Row::Start), (trig_time, Row::Start)]);
+        trig_rows.push((b.label("Recur every:", x0 + 16, gy + 92, 80), Row::Every));
+        let trig_every = b.edit(x0 + 100, gy + 90, 60, ES_NUMBER as u32);
         set_text(trig_every, "1");
-        let trig_unit = b.label("days", x0 + 168, gy + 100, 80);
+        let trig_unit = b.label("days", x0 + 168, gy + 92, 80);
+        trig_rows.extend([(trig_every, Row::Every), (trig_unit, Row::Every)]);
+        trig_rows.push((b.label("Days:", x0 + 16, gy + 92, 80), Row::MonthDays));
+        let trig_month_days = b.edit(x0 + 100, gy + 90, 260, 0);
+        set_text(trig_month_days, "1");
+        let hint = b.label(
+            "1 to 31 or last, for example: 1, 10-15, last",
+            x0 + 100,
+            gy + 122,
+            fw - 120,
+        );
+        trig_rows.extend([(trig_month_days, Row::MonthDays), (hint, Row::MonthDays)]);
+        trig_rows.push((b.label("On the:", x0 + 16, gy + 92, 80), Row::Weeks));
+        let mut trig_weeks = [HWND::default(); 5];
+        for (i, w) in WEEKS.iter().enumerate() {
+            trig_weeks[i] = b.check(w, x0 + 100 + (i as i32) * 76, gy + 92, 74, 0);
+            trig_rows.push((trig_weeks[i], Row::Weeks));
+        }
+        set_checked(trig_weeks[0], true);
         let mut trig_days = [HWND::default(); 7];
         for (i, d) in WEEKDAYS.iter().enumerate() {
-            trig_days[i] = b.check(d, x0 + 100 + (i as i32) * 64, gy + 136, 60, 0);
+            trig_days[i] = b.check(d, x0 + 100 + (i as i32) * 64, gy + 122, 60, 0);
+            trig_rows.push((trig_days[i], Row::Weekdays));
         }
+        trig_rows.push((b.label("Months:", x0 + 16, gy + 154, 80), Row::Months));
+        let mut trig_months = [HWND::default(); 12];
+        for (i, m) in MONTHS.iter().enumerate() {
+            let (col, row) = (i as i32 % 6, i as i32 / 6);
+            trig_months[i] = b.check(
+                m,
+                x0 + 100 + col * 64,
+                gy + 154 + row * 26,
+                60,
+                ID_TRIG_MONTH,
+            );
+            set_checked(trig_months[i], true);
+            trig_rows.push((trig_months[i], Row::Months));
+        }
+        let trig_all_months = b.check("All", x0 + 484, gy + 154, 60, ID_TRIG_ALL_MONTHS);
+        set_checked(trig_all_months, true);
+        trig_rows.push((trig_all_months, Row::Months));
         b.button(
             "Update selected",
             x0 + fw - 276,
-            gy + 178,
+            gy + 220,
             130,
             ID_TRIG_UPDATE,
         );
-        b.button("Add as new", x0 + fw - 136, gy + 178, 120, ID_TRIG_ADD);
+        b.button("Add as new", x0 + fw - 136, gy + 220, 120, ID_TRIG_ADD);
 
         // Actions
         b.page = 2;
@@ -783,6 +859,11 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 trig_every,
                 trig_unit,
                 trig_days,
+                trig_month_days,
+                trig_weeks,
+                trig_months,
+                trig_all_months,
+                trig_rows,
                 act_list,
                 act_path,
                 act_args,
@@ -878,15 +959,10 @@ fn selected_kind() -> TriggerKind {
         .unwrap_or(TriggerKind::Daily)
 }
 
-/// Enables only the inputs that matter for the chosen trigger type.
+/// Shows only the inputs that matter for the chosen trigger type.
 fn on_kind_changed() {
     let kind = selected_kind();
-    // SAFETY: EnableWindow takes a handle and a flag; a stale handle only fails.
-    with_dlg(|d| unsafe {
-        let _ = EnableWindow(d.trig_date, kind.has_start());
-        let _ = EnableWindow(d.trig_time, kind.has_start());
-        let recurring = matches!(kind, TriggerKind::Daily | TriggerKind::Weekly);
-        let _ = EnableWindow(d.trig_every, recurring);
+    with_dlg(|d| {
         set_text(
             d.trig_unit,
             if kind == TriggerKind::Weekly {
@@ -895,10 +971,43 @@ fn on_kind_changed() {
                 "days"
             },
         );
-        for h in d.trig_days {
-            let _ = EnableWindow(h, kind == TriggerKind::Weekly);
+        for (h, row) in &d.trig_rows {
+            let show = if row.used_by(kind) { SW_SHOW } else { SW_HIDE };
+            // SAFETY: ShowWindow takes a handle and a flag; a stale handle only fails.
+            unsafe {
+                let _ = ShowWindow(*h, show);
+            }
         }
     });
+}
+
+/// Keeps the month boxes and their "All" box in step.
+fn on_month_clicked(all: bool) {
+    with_dlg(|d| {
+        if all {
+            let on = checked(d.trig_all_months);
+            for h in d.trig_months {
+                set_checked(h, on);
+            }
+        } else {
+            set_checked(d.trig_all_months, mask(&d.trig_months) == ALL_MONTHS);
+        }
+    });
+}
+
+/// The checked boxes as bits, the first box being bit 0.
+fn mask(boxes: &[HWND]) -> i16 {
+    boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| checked(**h))
+        .fold(0, |m, (i, _)| m | (1 << i))
+}
+
+fn set_mask(boxes: &[HWND], mask: i16) {
+    for (i, h) in boxes.iter().enumerate() {
+        set_checked(*h, mask & (1 << i) != 0);
+    }
 }
 
 fn picker_time(h: HWND) -> SYSTEMTIME {
@@ -932,33 +1041,27 @@ fn set_picker(h: HWND, st: &SYSTEMTIME) {
 /// make a valid trigger.
 fn trigger_fields() -> Option<Trigger> {
     let kind = selected_kind();
-    let (date, time, every, days_of_week) = with_dlg(|d| {
-        let days = d
-            .trig_days
-            .iter()
-            .enumerate()
-            .filter(|(_, h)| checked(**h))
-            .fold(0i16, |m, (i, _)| m | (1 << i));
-        (
-            picker_time(d.trig_date),
-            picker_time(d.trig_time),
-            text(d.trig_every),
-            days,
-        )
+    let t = with_dlg(|d| {
+        let (date, time) = (picker_time(d.trig_date), picker_time(d.trig_time));
+        Trigger {
+            kind,
+            start: format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                date.wYear, date.wMonth, date.wDay, time.wHour, time.wMinute, time.wSecond
+            ),
+            interval: text(d.trig_every).trim().parse().unwrap_or(1).max(1),
+            days_of_week: mask(&d.trig_days),
+            // Text that isn't a list of days counts as no days.
+            days_of_month: parse_month_days(&text(d.trig_month_days)).unwrap_or(0),
+            weeks: mask(&d.trig_weeks),
+            months: mask(&d.trig_months),
+        }
     })?;
-    if kind == TriggerKind::Weekly && days_of_week == 0 {
-        message("Pick at least one day of the week.", MB_ICONWARNING);
+    if let Some(p) = t.problem() {
+        message(p, MB_ICONWARNING);
         return None;
     }
-    Some(Trigger {
-        kind,
-        start: format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            date.wYear, date.wMonth, date.wDay, time.wHour, time.wMinute, time.wSecond
-        ),
-        interval: every.trim().parse::<i16>().unwrap_or(1).max(1),
-        days_of_week,
-    })
+    Some(t)
 }
 
 fn add_or_update_trigger(update: bool) {
@@ -1011,8 +1114,17 @@ fn on_trigger_selected() {
             set_picker(d.trig_time, &st);
         }
         set_text(d.trig_every, &t.interval.to_string());
-        for (i, h) in d.trig_days.iter().enumerate() {
-            set_checked(*h, t.days_of_week & (1 << i) != 0);
+        set_mask(&d.trig_days, t.days_of_week);
+        // Other types have no monthly fields: leave the defaults for those.
+        if t.kind == TriggerKind::MonthlyDate {
+            set_text(d.trig_month_days, &month_days_text(t.days_of_month));
+        }
+        if t.kind == TriggerKind::MonthlyWeekday {
+            set_mask(&d.trig_weeks, t.weeks);
+        }
+        if Row::Months.used_by(t.kind) {
+            set_mask(&d.trig_months, t.months);
+            set_checked(d.trig_all_months, t.months == ALL_MONTHS);
         }
     });
     on_kind_changed();
@@ -1357,6 +1469,8 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_TRIG_UPDATE => add_or_update_trigger(true),
                     ID_TRIG_DELETE => delete_selected(true),
                     ID_TRIG_KIND if code == CBN_SELCHANGE => on_kind_changed(),
+                    ID_TRIG_MONTH => on_month_clicked(false),
+                    ID_TRIG_ALL_MONTHS => on_month_clicked(true),
                     ID_ACT_DELETE => delete_selected(false),
                     ID_ACT_ADD => add_or_update_action(false),
                     ID_ACT_UPDATE => add_or_update_action(true),

@@ -6,6 +6,7 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::app;
 use crate::win::{self, Remote, Shot, Win};
 
 // Static control styles (low bits of the style).
@@ -70,6 +71,15 @@ fn is_pushbutton(w: &Win) -> bool {
 
 fn is_text_static(w: &Win) -> bool {
     w.class.eq_ignore_ascii_case("Static") && (w.style & 0x1F) <= SS_RIGHT
+}
+
+/// The text of a standard message box. Windows sizes the box to its text and
+/// lays it out itself, so our own width estimate (a few pixels off there)
+/// says nothing about the app.
+fn is_message_text(w: &Win) -> bool {
+    is_text_static(w)
+        && win::class_of(w.parent) == "#32770"
+        && matches!(app::ctrl_id(w.hwnd), -1 | 0xFFFF)
 }
 
 /// Windows that are meant to sit on top of (or inside) their siblings.
@@ -181,7 +191,7 @@ pub fn run(top: HWND, shot: Option<&Shot>, m: &Measure) -> Vec<Finding> {
                 cw - unsafe { GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi as u32) } - px(4)
             } else if is_pushbutton(w) {
                 cw - px(8)
-            } else if is_text_static(w) {
+            } else if is_text_static(w) && !is_message_text(w) {
                 cw
             } else {
                 i32::MAX
