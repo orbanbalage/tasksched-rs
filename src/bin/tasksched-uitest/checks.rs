@@ -77,7 +77,9 @@ fn is_text_static(w: &Win) -> bool {
 /// lays it out itself, so our own width estimate (a few pixels off there)
 /// says nothing about the app.
 fn is_message_text(w: &Win) -> bool {
-    is_text_static(w) && win::class_of(w.parent) == "#32770" && app::ctrl_id(w.hwnd) == 0xFFFF
+    is_text_static(w)
+        && win::class_of(w.parent) == "#32770"
+        && matches!(app::ctrl_id(w.hwnd), -1 | 0xFFFF)
 }
 
 /// Windows that are meant to sit on top of (or inside) their siblings.
