@@ -1152,6 +1152,125 @@ fn check_saved_trigger(cx: &mut Ctx, days: u32) {
     }
 }
 
+/// Turns the test task's trigger into a monthly one through Properties and
+/// checks what was saved: first by date (from daily), then by weekday.
+fn edit_monthly(cx: &mut Ctx, by_weekday: bool) -> Res {
+    cx.select_own(TASK)?;
+    cx.menu_command('A', 'P')?;
+    let name = if by_weekday {
+        "properties-weekday"
+    } else {
+        "properties-monthly"
+    };
+    let d = find_dialog(cx, name)?;
+    d.show(cx, 1);
+    let page = d.page(1)?;
+    let list = need(by_id(page, ID_TRIG_LIST), "no trigger list")?;
+    let kind = need(by_id(page, ID_TRIG_KIND), "no trigger kind box")?;
+    let update = need(by_id(page, ID_TRIG_UPDATE), "no Update selected button")?;
+    app::list_click(list, 0);
+    win::sleep(200);
+    let (shown, new) = if by_weekday { (3, 4) } else { (1, 3) };
+    if app::combo_selected(kind) != Some(shown) {
+        cx.rec.finding(
+            name,
+            "action",
+            "selecting the saved trigger does not show its type",
+            None,
+        );
+    }
+    win::click(kind);
+    win::key(VK_ESCAPE);
+    win::key(VK_HOME);
+    for _ in 0..new {
+        win::key(VK_DOWN);
+    }
+    win::sleep(200);
+    let click_box = |label: &str| -> Res {
+        let w = checkboxes(page).into_iter().find(|w| w.text == label);
+        win::click(need(w, &format!("no \"{label}\" box"))?.hwnd);
+        Ok(())
+    };
+    let (want, parts) = if by_weekday {
+        // "First" is on by default and February comes from the saved trigger.
+        click_box("Last")?;
+        click_box("Mon")?;
+        (
+            "Monthly in Feb on the first, last Mon at 23:59, from 2099-01-01 23:59",
+            [
+                "<Week>1</Week>",
+                "<Week>Last</Week>",
+                "<Monday",
+                "<February",
+            ],
+        )
+    } else {
+        // All months off, then only February.
+        click_box("All")?;
+        click_box("Feb")?;
+        let days = need(
+            of_class(page, "Edit").get(1).copied(),
+            "no days of the month box",
+        )?;
+        // A day February never has must be refused.
+        set_edit(days, "30");
+        win::click(update);
+        if message_box(cx, "monthly-impossible-date").is_none() {
+            cx.rec.finding(
+                name,
+                "action",
+                "30 February was accepted as a trigger",
+                None,
+            );
+        }
+        set_edit(days, "1, 15, last");
+        (
+            "Monthly in Feb on day 1, 15, last at 23:59, from 2099-01-01 23:59",
+            [
+                "<Day>1</Day>",
+                "<Day>15</Day>",
+                "<Day>Last</Day>",
+                "<February",
+            ],
+        )
+    };
+    win::click(update);
+    win::sleep(300);
+    let got = app::list_text(list, 0, 0);
+    if got != want {
+        cx.rec.finding(
+            name,
+            "action",
+            &format!("the trigger reads \"{got}\", expected \"{want}\""),
+            None,
+        );
+    }
+    d.check(cx, "updated", true);
+    press_dialog_button(&d, 1)?;
+    if !cx.wait_gone(d.hwnd, 10) {
+        let msg = message_box(cx, "monthly-save-error").unwrap_or_default();
+        win::activate(d.hwnd);
+        win::key(VK_ESCAPE);
+        return Err(format!("OK did not close Properties: {msg}"));
+    }
+    let xml = cx.fx.task_xml().unwrap_or_default();
+    for part in parts.into_iter().chain(["<Interval>PT5M</Interval>"]) {
+        if !xml.contains(part) {
+            cx.rec.finding(
+                name,
+                "action",
+                &format!("the saved task's trigger has no {part}"),
+                None,
+            );
+        }
+    }
+    if xml.contains("<March") {
+        cx.rec
+            .finding(name, "action", "unchecked months were saved", None);
+    }
+    Ok(())
+}
+
 fn exercise_actions(cx: &mut Ctx, d: &Dlg, new: bool) -> Res {
     d.show(cx, 2);
     let page = d.page(2)?;
@@ -1426,6 +1545,9 @@ fn properties_dialog(cx: &mut Ctx) -> Res {
         return Err(format!("OK did not close Properties: {msg}"));
     }
     check_saved_trigger(cx, 4);
+
+    edit_monthly(cx, false)?;
+    edit_monthly(cx, true)?;
 
     // Reopen with the Action menu and cancel with the button.
     cx.select_own(TASK)?;

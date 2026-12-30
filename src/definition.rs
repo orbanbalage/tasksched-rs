@@ -13,20 +13,27 @@ use windows::core::{BSTR, Interface, Result};
 use crate::tasks::{split_path, variant_i32};
 use crate::util::{boundary_to_local, local_to_utc_boundary};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TriggerKind {
+    #[default]
     OneTime,
     Daily,
     Weekly,
+    /// On days of the month (1 to 31, or the last one).
+    MonthlyDate,
+    /// On weekdays of chosen weeks, such as the first Monday.
+    MonthlyWeekday,
     Logon,
     Startup,
 }
 
 impl TriggerKind {
-    pub const ALL: [TriggerKind; 5] = [
+    pub const ALL: [TriggerKind; 7] = [
         TriggerKind::OneTime,
         TriggerKind::Daily,
         TriggerKind::Weekly,
+        TriggerKind::MonthlyDate,
+        TriggerKind::MonthlyWeekday,
         TriggerKind::Logon,
         TriggerKind::Startup,
     ];
@@ -36,24 +43,33 @@ impl TriggerKind {
             TriggerKind::OneTime => "One time",
             TriggerKind::Daily => "Daily",
             TriggerKind::Weekly => "Weekly",
+            TriggerKind::MonthlyDate => "Monthly by date",
+            TriggerKind::MonthlyWeekday => "Monthly by weekday",
             TriggerKind::Logon => "At log on",
             TriggerKind::Startup => "At startup",
         }
     }
 
     pub fn has_start(self) -> bool {
-        matches!(
-            self,
-            TriggerKind::OneTime | TriggerKind::Daily | TriggerKind::Weekly
-        )
+        !matches!(self, TriggerKind::Logon | TriggerKind::Startup)
     }
 }
 
 /// Weekday bits as Task Scheduler uses them: Sunday = 1 … Saturday = 64.
 pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/// Month bits: January = 1 … December = 2048.
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+pub const ALL_MONTHS: i16 = 0xFFF;
+/// Week bits: first = 1 … fourth = 8, last = 16.
+pub const WEEKS: [&str; 5] = ["First", "Second", "Third", "Fourth", "Last"];
+const LAST_WEEK: i16 = 16;
+/// "Last day" in [`Trigger::days_of_month`]; day 1 is bit 0.
+const LAST_DAY: u32 = 1 << 31;
 
 /// The parts of a trigger that the dialog can edit.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Trigger {
     pub kind: TriggerKind,
     /// Local time, `YYYY-MM-DDTHH:MM:SS`.
@@ -61,11 +77,48 @@ pub struct Trigger {
     /// Every N days (daily) or weeks (weekly).
     pub interval: i16,
     pub days_of_week: i16,
+    /// Monthly by date: day 1 is bit 0, "last day" bit 31.
+    pub days_of_month: u32,
+    /// Monthly by weekday: bits in the order of [`WEEKS`].
+    pub weeks: i16,
+    /// Both monthly types: bits in the order of [`MONTHS`].
+    pub months: i16,
 }
 
 impl Trigger {
     fn summary(&self) -> String {
-        describe(self.kind, &self.start, self.interval, self.days_of_week)
+        describe(self)
+    }
+
+    /// Why this trigger could never run, in words for the user.
+    pub fn problem(&self) -> Option<&'static str> {
+        let monthly = matches!(
+            self.kind,
+            TriggerKind::MonthlyDate | TriggerKind::MonthlyWeekday
+        );
+        let weekdays = matches!(self.kind, TriggerKind::Weekly | TriggerKind::MonthlyWeekday);
+        if self.kind == TriggerKind::MonthlyDate && self.days_of_month == 0 {
+            Some("Enter days of the month from 1 to 31, or last. For example: 1, 15, last")
+        } else if self.kind == TriggerKind::MonthlyWeekday && self.weeks == 0 {
+            Some("Pick at least one week of the month.")
+        } else if weekdays && self.days_of_week == 0 {
+            Some("Pick at least one day of the week.")
+        } else if monthly && self.months == 0 {
+            Some("Pick at least one month.")
+        } else if self.kind == TriggerKind::MonthlyDate && !self.has_real_date() {
+            Some("None of the chosen months has that many days.")
+        } else {
+            None
+        }
+    }
+
+    /// Whether any chosen month has any of the chosen days.
+    fn has_real_date(&self) -> bool {
+        const LENGTHS: [u32; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        self.days_of_month & LAST_DAY != 0
+            || LENGTHS.iter().enumerate().any(|(m, len)| {
+                self.months & (1 << m) != 0 && self.days_of_month.trailing_zeros() < *len
+            })
     }
 
     /// Whether both mean the same, ignoring fields their type doesn't use.
@@ -76,6 +129,14 @@ impl Trigger {
                 TriggerKind::Daily => self.interval == other.interval,
                 TriggerKind::Weekly => {
                     self.interval == other.interval && self.days_of_week == other.days_of_week
+                }
+                TriggerKind::MonthlyDate => {
+                    self.days_of_month == other.days_of_month && self.months == other.months
+                }
+                TriggerKind::MonthlyWeekday => {
+                    self.weeks == other.weeks
+                        && self.days_of_week == other.days_of_week
+                        && self.months == other.months
                 }
                 _ => true,
             }
@@ -88,7 +149,7 @@ pub struct ExistingTrigger {
     pub index: i32,
     summary: String,
     enabled: bool,
-    /// `None` for types the dialog can't edit (monthly, on an event, ...).
+    /// `None` for types the dialog can't edit (on an event, on idle, ...).
     fields: Option<Trigger>,
     /// Whether `fields` was changed; if not, saving leaves it alone.
     edited: bool,
@@ -269,40 +330,96 @@ fn parse_hours(d: &str) -> Option<u32> {
     (hours > 0).then_some(hours)
 }
 
-fn days_text(mask: i16) -> String {
-    let days: Vec<&str> = (0..7)
-        .filter(|i| mask & (1 << i) != 0)
-        .map(|i| WEEKDAYS[i])
-        .collect();
-    if days.is_empty() {
-        "no days".into()
-    } else {
-        days.join(", ")
-    }
+/// The names whose bits are set, such as `Mon, Fri`.
+fn names_text(mask: i16, names: &[&str]) -> String {
+    names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, n)| *n)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-fn describe(kind: TriggerKind, start: &str, interval: i16, days: i16) -> String {
-    let at = start.replace('T', " ").chars().take(16).collect::<String>();
-    match kind {
-        TriggerKind::OneTime => format!("One time at {at}"),
-        TriggerKind::Daily if interval <= 1 => {
-            format!("Daily at {}, from {at}", at.get(11..).unwrap_or(""))
+/// Days of the month as the dialog shows them: `1-5, 15, last`.
+pub fn month_days_text(mask: u32) -> String {
+    let on = |d: u32| (1..=31).contains(&d) && mask & (1 << (d - 1)) != 0;
+    let mut parts = Vec::new();
+    let mut d = 1;
+    while d <= 31 {
+        let first = d;
+        while on(d) {
+            d += 1;
         }
-        TriggerKind::Daily => format!(
-            "Every {interval} days at {}, from {at}",
-            at.get(11..).unwrap_or("")
-        ),
-        TriggerKind::Weekly => {
-            let every = if interval <= 1 {
-                "Weekly".to_string()
-            } else {
-                format!("Every {interval} weeks")
-            };
-            format!(
-                "{every} on {} at {}, from {at}",
-                days_text(days),
-                at.get(11..).unwrap_or("")
-            )
+        match d - first {
+            0 => d += 1,
+            1 => parts.push(first.to_string()),
+            2 => parts.extend([first.to_string(), (first + 1).to_string()]),
+            _ => parts.push(format!("{first}-{}", d - 1)),
+        }
+    }
+    if mask & LAST_DAY != 0 {
+        parts.push("last".into());
+    }
+    parts.join(", ")
+}
+
+/// The reverse of [`month_days_text`]. `None` if any part isn't a day.
+pub fn parse_month_days(s: &str) -> Option<u32> {
+    let day = |s: &str| {
+        s.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|d| (1..=31).contains(d))
+    };
+    let mut mask = 0;
+    for part in s.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
+        if part.eq_ignore_ascii_case("last") {
+            mask |= LAST_DAY;
+            continue;
+        }
+        let (from, to) = match part.split_once('-') {
+            Some((a, b)) => (day(a)?, day(b)?),
+            None => (day(part)?, day(part)?),
+        };
+        if from > to {
+            return None;
+        }
+        for d in from..=to {
+            mask |= 1 << (d - 1);
+        }
+    }
+    Some(mask)
+}
+
+fn describe(t: &Trigger) -> String {
+    let at = t
+        .start
+        .replace('T', " ")
+        .chars()
+        .take(16)
+        .collect::<String>();
+    let when = format!("at {}, from {at}", at.get(11..).unwrap_or(""));
+    let interval = t.interval;
+    let weekdays = names_text(t.days_of_week, &WEEKDAYS);
+    let monthly = if t.months == ALL_MONTHS {
+        "Monthly".to_string()
+    } else {
+        format!("Monthly in {}", names_text(t.months, &MONTHS))
+    };
+    match t.kind {
+        TriggerKind::OneTime => format!("One time at {at}"),
+        TriggerKind::Daily if interval <= 1 => format!("Daily {when}"),
+        TriggerKind::Daily => format!("Every {interval} days {when}"),
+        TriggerKind::Weekly if interval <= 1 => format!("Weekly on {weekdays} {when}"),
+        TriggerKind::Weekly => format!("Every {interval} weeks on {weekdays} {when}"),
+        TriggerKind::MonthlyDate => {
+            let days = month_days_text(t.days_of_month);
+            format!("{monthly} on day {days} {when}")
+        }
+        TriggerKind::MonthlyWeekday => {
+            let weeks = names_text(t.weeks, &WEEKS).to_lowercase();
+            format!("{monthly} on the {weeks} {weekdays} {when}")
         }
         TriggerKind::Logon => "At log on".into(),
         TriggerKind::Startup => "At startup".into(),
@@ -320,6 +437,8 @@ fn read_trigger(t: &ITrigger) -> Option<Trigger> {
             TASK_TRIGGER_TIME => TriggerKind::OneTime,
             TASK_TRIGGER_DAILY => TriggerKind::Daily,
             TASK_TRIGGER_WEEKLY => TriggerKind::Weekly,
+            TASK_TRIGGER_MONTHLY => TriggerKind::MonthlyDate,
+            TASK_TRIGGER_MONTHLYDOW => TriggerKind::MonthlyWeekday,
             TASK_TRIGGER_LOGON => TriggerKind::Logon,
             TASK_TRIGGER_BOOT => TriggerKind::Startup,
             _ => return None,
@@ -329,21 +448,44 @@ fn read_trigger(t: &ITrigger) -> Option<Trigger> {
         } else {
             String::new()
         };
-        let (mut interval, mut days_of_week) = (1i16, 0i16);
-        if kind == TriggerKind::Daily {
-            let d = t.cast::<IDailyTrigger>().ok()?;
-            d.DaysInterval(&raw mut interval).ok()?;
-        } else if kind == TriggerKind::Weekly {
-            let w = t.cast::<IWeeklyTrigger>().ok()?;
-            w.WeeksInterval(&raw mut interval).ok()?;
-            w.DaysOfWeek(&raw mut days_of_week).ok()?;
-        }
-        Some(Trigger {
+        let mut f = Trigger {
             kind,
             start,
-            interval,
-            days_of_week,
-        })
+            interval: 1,
+            ..Default::default()
+        };
+        match kind {
+            TriggerKind::Daily => {
+                let d = t.cast::<IDailyTrigger>().ok()?;
+                d.DaysInterval(&raw mut f.interval).ok()?;
+            }
+            TriggerKind::Weekly => {
+                let w = t.cast::<IWeeklyTrigger>().ok()?;
+                w.WeeksInterval(&raw mut f.interval).ok()?;
+                w.DaysOfWeek(&raw mut f.days_of_week).ok()?;
+            }
+            TriggerKind::MonthlyDate => {
+                let m = t.cast::<IMonthlyTrigger>().ok()?;
+                let mut days = 0;
+                m.DaysOfMonth(&raw mut days).ok()?;
+                f.days_of_month = days.cast_unsigned();
+                if get_bool(|p| m.RunOnLastDayOfMonth(p)) {
+                    f.days_of_month |= LAST_DAY;
+                }
+                m.MonthsOfYear(&raw mut f.months).ok()?;
+            }
+            TriggerKind::MonthlyWeekday => {
+                let m = t.cast::<IMonthlyDOWTrigger>().ok()?;
+                m.WeeksOfMonth(&raw mut f.weeks).ok()?;
+                if get_bool(|p| m.RunOnLastWeekOfMonth(p)) {
+                    f.weeks |= LAST_WEEK;
+                }
+                m.DaysOfWeek(&raw mut f.days_of_week).ok()?;
+                m.MonthsOfYear(&raw mut f.months).ok()?;
+            }
+            _ => {}
+        }
+        Some(f)
     }
 }
 
@@ -419,6 +561,19 @@ fn write_trigger(trig: &ITrigger, t: &Trigger, utc: bool) -> Result<()> {
                     t.days_of_week
                 })?;
             }
+            TriggerKind::MonthlyDate => {
+                let m = trig.cast::<IMonthlyTrigger>()?;
+                m.SetDaysOfMonth((t.days_of_month & !LAST_DAY).cast_signed())?;
+                m.SetRunOnLastDayOfMonth(vb(t.days_of_month & LAST_DAY != 0))?;
+                m.SetMonthsOfYear(t.months)?;
+            }
+            TriggerKind::MonthlyWeekday => {
+                let m = trig.cast::<IMonthlyDOWTrigger>()?;
+                m.SetWeeksOfMonth(t.weeks & !LAST_WEEK)?;
+                m.SetRunOnLastWeekOfMonth(vb(t.weeks & LAST_WEEK != 0))?;
+                m.SetDaysOfWeek(t.days_of_week)?;
+                m.SetMonthsOfYear(t.months)?;
+            }
             _ => {}
         }
     }
@@ -430,6 +585,8 @@ fn create_trigger(tc: &ITriggerCollection, t: &Trigger, utc: bool, user: &str) -
         TriggerKind::OneTime => TASK_TRIGGER_TIME,
         TriggerKind::Daily => TASK_TRIGGER_DAILY,
         TriggerKind::Weekly => TASK_TRIGGER_WEEKLY,
+        TriggerKind::MonthlyDate => TASK_TRIGGER_MONTHLY,
+        TriggerKind::MonthlyWeekday => TASK_TRIGGER_MONTHLYDOW,
         TriggerKind::Logon => TASK_TRIGGER_LOGON,
         TriggerKind::Startup => TASK_TRIGGER_BOOT,
     };
@@ -456,6 +613,10 @@ fn delay(t: &ITrigger) -> String {
         } else if let Ok(t) = t.cast::<IDailyTrigger>() {
             get_bstr(|p| t.RandomDelay(p))
         } else if let Ok(t) = t.cast::<IWeeklyTrigger>() {
+            get_bstr(|p| t.RandomDelay(p))
+        } else if let Ok(t) = t.cast::<IMonthlyTrigger>() {
+            get_bstr(|p| t.RandomDelay(p))
+        } else if let Ok(t) = t.cast::<IMonthlyDOWTrigger>() {
             get_bstr(|p| t.RandomDelay(p))
         } else if let Ok(t) = t.cast::<ILogonTrigger>() {
             get_bstr(|p| t.Delay(p))
@@ -504,6 +665,10 @@ fn copy_hidden_settings(from: &ITrigger, to: &ITrigger, same_delay: bool) -> Res
             } else if let Ok(t) = to.cast::<IDailyTrigger>() {
                 t.SetRandomDelay(&d)?;
             } else if let Ok(t) = to.cast::<IWeeklyTrigger>() {
+                t.SetRandomDelay(&d)?;
+            } else if let Ok(t) = to.cast::<IMonthlyTrigger>() {
+                t.SetRandomDelay(&d)?;
+            } else if let Ok(t) = to.cast::<IMonthlyDOWTrigger>() {
                 t.SetRandomDelay(&d)?;
             } else if let Ok(t) = to.cast::<ILogonTrigger>() {
                 t.SetDelay(&d)?;
@@ -866,11 +1031,16 @@ mod tests {
     #[test]
     fn summaries() {
         assert_eq!(
-            describe(TriggerKind::Daily, "2026-12-06T19:00:00", 1, 0),
+            describe(&fields(TriggerKind::Daily, "2026-12-06T19:00:00", 1, 0)),
             "Daily at 19:00, from 2026-12-06 19:00"
         );
         assert_eq!(
-            describe(TriggerKind::Weekly, "2026-12-06T08:30:00", 2, 2 | 32),
+            describe(&fields(
+                TriggerKind::Weekly,
+                "2026-12-06T08:30:00",
+                2,
+                2 | 32
+            )),
             "Every 2 weeks on Mon, Fri at 08:30, from 2026-12-06 08:30"
         );
     }
@@ -914,7 +1084,122 @@ mod tests {
             start: start.into(),
             interval,
             days_of_week,
+            ..Default::default()
         }
+    }
+
+    fn by_date(days: &str, months: i16) -> Trigger {
+        Trigger {
+            days_of_month: parse_month_days(days).unwrap(),
+            months,
+            ..fields(TriggerKind::MonthlyDate, "2026-12-06T19:00:00", 1, 0)
+        }
+    }
+
+    fn by_weekday(weeks: i16, days: i16, months: i16) -> Trigger {
+        Trigger {
+            weeks,
+            months,
+            ..fields(TriggerKind::MonthlyWeekday, "2026-12-06T19:00:00", 1, days)
+        }
+    }
+
+    #[test]
+    fn month_days() {
+        for (typed, shown) in [
+            ("1, 15, last", "1, 15, last"),
+            ("LAST;3;2", "2, 3, last"),
+            ("29-31,1 - 3", "1-3, 29-31"),
+            ("1-31", "1-31"),
+            ("", ""),
+        ] {
+            assert_eq!(month_days_text(parse_month_days(typed).unwrap()), shown);
+        }
+        for bad in ["0", "32", "5-2", "x", "1 2", "-1", "1-", "99999999999"] {
+            assert_eq!(parse_month_days(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn monthly_summaries_and_problems() {
+        assert_eq!(
+            describe(&by_date("1, 15, last", ALL_MONTHS)),
+            "Monthly on day 1, 15, last at 19:00, from 2026-12-06 19:00"
+        );
+        assert_eq!(
+            describe(&by_weekday(1 | LAST_WEEK, 2, 1 | 64)),
+            "Monthly in Jan, Jul on the first, last Mon at 19:00, from 2026-12-06 19:00"
+        );
+        assert!(by_date("29", 2).problem().is_none());
+        assert!(by_date("last", 2).problem().is_none());
+        assert!(by_date("30", 2).problem().is_some());
+        assert!(by_date("31", 8 | 32).problem().is_some());
+        assert!(by_date("31", 8 | 16).problem().is_none());
+        assert!(by_date("", ALL_MONTHS).problem().is_some());
+        assert!(by_date("1", 0).problem().is_some());
+        assert!(by_weekday(1, 2, 1).problem().is_none());
+        assert!(by_weekday(0, 2, 1).problem().is_some());
+        assert!(by_weekday(1, 0, 1).problem().is_some());
+        assert!(by_weekday(1, 2, 0).problem().is_some());
+    }
+
+    #[test]
+    fn edit_monthly_by_date() {
+        let t = format!(
+            "<CalendarTrigger>{HIDDEN}<StartBoundary>2026-12-06T19:00:00</StartBoundary>\
+             <RandomDelay>PT30S</RandomDelay><ScheduleByMonth>\
+             <DaysOfMonth><Day>1</Day><Day>31</Day><Day>Last</Day></DaysOfMonth>\
+             <Months><January/><December/></Months></ScheduleByMonth></CalendarTrigger>"
+        );
+        let xml = edit_triggers(&t, |v| {
+            let f = v[0].fields().unwrap();
+            assert_eq!(f.kind, TriggerKind::MonthlyDate);
+            assert_eq!(month_days_text(f.days_of_month), "1, 31, last");
+            assert_eq!(f.months, 1 | 2048);
+            assert!(v[0].update(by_date("15, last", 2)));
+        });
+        has(&xml, HIDDEN);
+        has(&xml, "<RandomDelay>PT30S</RandomDelay>");
+        has(&xml, "<Months><February/></Months>");
+        has(&xml, "<Day>15</Day><Day>Last</Day></DaysOfMonth>");
+        assert!(!xml.contains("<Day>1</Day>"), "{xml}");
+        // Without "last" the flag has to go away again.
+        let xml = edit_triggers(&t, |v| assert!(v[0].update(by_date("31", 1))));
+        has(&xml, "<DaysOfMonth><Day>31</Day></DaysOfMonth>");
+    }
+
+    #[test]
+    fn edit_monthly_by_weekday() {
+        let t = "<CalendarTrigger><StartBoundary>2026-12-06T19:00:00</StartBoundary>\
+             <RandomDelay>PT30S</RandomDelay><ScheduleByMonthDayOfWeek>\
+             <Weeks><Week>2</Week><Week>Last</Week></Weeks><DaysOfWeek><Friday/></DaysOfWeek>\
+             <Months><March/></Months></ScheduleByMonthDayOfWeek></CalendarTrigger>";
+        let xml = edit_triggers(t, |v| {
+            let f = v[0].fields().unwrap();
+            assert_eq!(f.kind, TriggerKind::MonthlyWeekday);
+            assert_eq!((f.weeks, f.days_of_week, f.months), (2 | LAST_WEEK, 32, 4));
+            assert!(v[0].update(by_weekday(1, 2, 8)));
+        });
+        has(&xml, "<Weeks><Week>1</Week></Weeks>");
+        has(&xml, "<DaysOfWeek><Monday/></DaysOfWeek>");
+        has(&xml, "<Months><April/></Months>");
+        has(&xml, "<RandomDelay>PT30S</RandomDelay>");
+        // Changing between the two monthly types keeps the delay too.
+        let xml = edit_triggers(t, |v| assert!(v[0].update(by_date("1", ALL_MONTHS))));
+        has(&xml, "<DaysOfMonth><Day>1</Day></DaysOfMonth>");
+        has(&xml, "<RandomDelay>PT30S</RandomDelay>");
+        assert!(!xml.contains("DayOfWeek"), "{xml}");
+    }
+
+    #[test]
+    fn new_monthly_triggers() {
+        let xml = edit_triggers("", |v| {
+            v.push(TriggerSpec::New(by_date("last", ALL_MONTHS)));
+            v.push(TriggerSpec::New(by_weekday(LAST_WEEK, 32, 1)));
+        });
+        has(&xml, "<DaysOfMonth><Day>Last</Day></DaysOfMonth>");
+        has(&xml, "<Weeks><Week>Last</Week></Weeks>");
+        has(&xml, "<December/>");
     }
 
     fn has(xml: &str, part: &str) {
