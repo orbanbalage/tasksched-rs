@@ -57,7 +57,7 @@ cargo uitest-sandbox --quick
 
 ## Run-as test
 
-`tests/run_as.rs` saves a task as SYSTEM, another user, a group and so on, runs it and checks who it ran as. It needs administrator rights and a throwaway account, so it is skipped by `cargo test` and runs on GitHub ("Run-as test") when a pull request changes that code.
+`tests/run_as.rs` saves a task as SYSTEM, another user, a group and so on, runs it and checks who it ran as. It needs administrator rights and a throwaway account, so it is skipped by `cargo test` and runs on GitHub ("Run-as test") when a pull request changes that code. The same workflow clicks through the run-as fields and keeps the screenshots.
 
 ## Icon test
 

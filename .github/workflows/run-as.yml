@@ -4,7 +4,7 @@ name: Run-as test
 # The runner is thrown away afterwards, and so is the account.
 on:
   pull_request:
-    paths: [src/account.rs, src/definition.rs, tests/run_as.rs, .github/workflows/run-as.yml]
+    paths: [src/account.rs, src/definition.rs, src/dialog.rs, tests/run_as.rs, .github/workflows/run-as.yml]
 
 permissions:
   contents: read
@@ -26,3 +26,11 @@ jobs:
           net user $env:TASKSCHED_TEST_USER $env:TASKSCHED_TEST_PASSWORD /add
           if ($LASTEXITCODE -ne 0) { throw 'Could not make the test account' }
           cargo test --locked --lib --test run_as -- --include-ignored --nocapture
+      - name: Click through the run-as fields
+        shell: pwsh
+        run: cargo uitest --only=account --throwaway-account
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: run-as-screens
+          path: target/uitest
