@@ -81,6 +81,7 @@ function Wait-For([string]$What, [scriptblock]$Find, [int]$Seconds = 60) {
         if ($found) { return $found }
         Start-Sleep -Milliseconds 25
     }
+    if ($p) { $p.Refresh(); Write-Host "    $($p.ProcessName) exited: $($p.HasExited), title '$($p.MainWindowTitle)', root tasks: $rootTasks" }
     if ($main) { Show-Windows $main }
     throw "Timed out waiting for $What"
 }
@@ -147,7 +148,7 @@ function Measure-BuiltIn {
             }
         }
         $libraryMs = $sw.Elapsed.TotalMilliseconds
-        [Win]::SendMessage($tree, 0x110B, [IntPtr]9, $library) | Out-Null                  # TVM_SELECTITEM
+        foreach ($key in 0x24, 0x28) { [Win]::PostMessage($tree, 0x100, [IntPtr]$key, $none) | Out-Null }   # Home, Down
         $list = Wait-For 'the task list' { Find-List $main 'WindowsForms10.SysListView32' $rootTasks }
         $listMs = $sw.Elapsed.TotalMilliseconds
         Start-Sleep -Seconds 3
