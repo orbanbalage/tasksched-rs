@@ -921,7 +921,7 @@ mod tests {
             let svc = crate::tasks::connect().expect("Task Scheduler service");
             let def = svc.NewTask(0).unwrap();
             def.SetXmlText(&BSTR::from(xml)).unwrap();
-            let mut spec = spec_from_definition(&def, None, "\\", "test").unwrap();
+            let mut spec = spec_from_definition(&def, None, "\\", "test", String::new()).unwrap();
             edit(&mut spec.triggers);
             save_triggers(&def, &spec.triggers, "someone").unwrap();
             let mut out = BSTR::new();
