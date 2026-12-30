@@ -172,6 +172,9 @@ struct State {
     hist_refresh_pending: bool,
 
     tasks_status: String,
+    /// Until then a refresh leaves `tasks_status` alone, so that "Saved …"
+    /// can be read before the task count takes its place.
+    status_until: Option<Instant>,
     hist_status: String,
 }
 
@@ -442,6 +445,7 @@ pub fn run(start: Instant) {
                 hist_done: false,
                 hist_refresh_pending: false,
                 tasks_status: "Loading tasks…".into(),
+                status_until: None,
                 hist_status: String::new(),
             })
         });
@@ -1334,7 +1338,7 @@ fn on_tasks(msg: TasksMsg) {
                     now.wSecond,
                     REFRESH_EVERY_MS / 1000
                 );
-                s.tasks_status = if s.first_load {
+                let counts = if s.first_load {
                     format!(
                         "{} tasks in {} folders: {timing}, on screen at {}",
                         list.rows.len(),
@@ -1348,6 +1352,9 @@ fn on_tasks(msg: TasksMsg) {
                         list.folders.len()
                     )
                 };
+                if s.status_until.is_none_or(|t| t <= Instant::now()) {
+                    s.tasks_status = counts;
+                }
                 s.cells = list.rows.iter().map(task_cells).collect();
                 s.rows = list.rows;
                 let changed = s.folders != list.folders;
@@ -1741,6 +1748,7 @@ fn on_saved(msg: SavedMsg) {
     if let Ok(saved) = &msg.0 {
         with_state(|s| {
             s.tasks_status = format!("Saved {}", saved.path);
+            s.status_until = Some(Instant::now() + Duration::from_secs(3));
             // Force a full reload so a new task (or folder) shows up right away.
             s.reload_pending = false;
         });
