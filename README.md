@@ -14,6 +14,8 @@ A native front end for the tasks already on your PC, written in Rust. Click a ta
 ![Built with Rust](https://img.shields.io/badge/built_with-Rust-D34516?logo=rust)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3f8ae6)](LICENSE)
 
+<a href="https://buymeacoffee.com/orbanbalage"><img src="https://img.buymeacoffee.com/button-api/?text=Buy+me+a+coffee&amp;emoji=&amp;slug=orbanbalage&amp;button_colour=FFDD00&amp;font_colour=000000&amp;font_family=Cookie&amp;outline_colour=000000&amp;coffee_colour=ffffff" height="44" alt="Buy me a coffee"></a>
+
 [Get it](#get-it) · [What it does](#what-it-does) · [Shortcuts](#shortcuts) · [How it stays fast](#how-it-stays-fast) · [Development](docs/development.md)
 
 <img src="docs/images/main-window.png" width="900" alt="The main window: folders on the left, a folder's tasks at the top right, and the selected task's History with a filter box below">
@@ -112,3 +114,7 @@ A refresh only asks the log for events newer than the newest one on screen, so i
 ## Contributing
 
 [docs/development.md](docs/development.md) covers building, the click-through UI test that runs in Windows Sandbox, the speed comparison, releases, and the rules for `unsafe` code. Licensed under [MIT](LICENSE).
+
+## Support
+
+If tasksched-rs saves you time, you can [buy me a coffee](https://buymeacoffee.com/orbanbalage).
