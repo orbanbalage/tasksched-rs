@@ -3,7 +3,7 @@
   Compares tasksched with the built-in Task Scheduler (taskschd.msc): time from launch to the task list, and the
   longest time the window stops answering while a task's History is opened.
 .DESCRIPTION
-  Run it as administrator in Windows PowerShell 5.1 (it uses UI Automation), after `cargo build --release`.
+  Run it as administrator, after `cargo build --release`.
   It turns task History on, creates the task \TaskschedBench, runs it for -FillSeconds seconds so it has a History to
   show, and deletes it at the end. The events stay in the History log.
 
@@ -13,17 +13,18 @@
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\tasksched.exe'),
     [int]$Runs = 3,
-    [int]$FillSeconds = 45,
+    [int]$FillSeconds = 30,
     [int]$WatchSeconds = 60,
-    [switch]$DumpUi
+    [switch]$ShowWindows
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 public static class Win {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -32,6 +33,17 @@ public static class Win {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, EnumProc f, IntPtr l);
+    public static string ClassOf(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
+    /// Visible windows inside `parent` whose class name contains `cls`.
+    public static List<IntPtr> Inside(IntPtr parent, string cls) {
+        var found = new List<IntPtr>();
+        EnumChildWindows(parent, (h, l) => { if (IsWindowVisible(h) && ClassOf(h).Contains(cls)) found.Add(h); return true; }, IntPtr.Zero);
+        return found;
+    }
     /// LVM_GETITEMCOUNT
     public static int Rows(IntPtr list) { return (int)SendMessage(list, 0x1004, IntPtr.Zero, IntPtr.Zero); }
 }
@@ -59,35 +71,32 @@ public class FreezeProbe {
 
 $TaskName = '!TaskschedBench'   # sorts first in both task lists
 $Log = 'Microsoft-Windows-TaskScheduler/Operational'
-$A = [System.Windows.Automation.AutomationElement]
-$Scope = [System.Windows.Automation.TreeScope]
-$Type = [System.Windows.Automation.ControlType]
-$Select = [System.Windows.Automation.SelectionItemPattern]::Pattern
+$none = [IntPtr]::Zero
 
-function Where-Is($property, $value) { New-Object System.Windows.Automation.PropertyCondition($property, $value) }
-function Both($a, $b) { New-Object System.Windows.Automation.AndCondition($a, $b) }
-
-function Wait-Element($parent, $condition, [int]$Seconds = 60, $In = $Scope::Descendants) {
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
-        $found = $parent.FindFirst($In, $condition)
+# Calls $Find every 25 ms until it returns something.
+function Wait-For([string]$What, [scriptblock]$Find, [int]$Seconds = 60) {
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    while ($w.Elapsed.TotalSeconds -lt $Seconds) {
+        $found = & $Find
         if ($found) { return $found }
         Start-Sleep -Milliseconds 25
     }
-    return $null
+    if ($main) { Show-Windows $main }
+    throw "Timed out waiting for $What"
 }
 
-$isTask = Both (Where-Is $A::NameProperty $TaskName) (New-Object System.Windows.Automation.OrCondition(
-        (Where-Is $A::ControlTypeProperty $Type::ListItem), (Where-Is $A::ControlTypeProperty $Type::DataItem)))
+function Show-Windows($main) {
+    foreach ($h in [Win]::Inside($main, '')) {
+        $c = [Win]::ClassOf($h)
+        if ($c -match 'ListView|TabControl|TreeView') { Write-Host "    $c rows=$([Win]::Rows($h)) tabs=$([Win]::SendMessage($h, 0x1304, $none, $none))" }
+    }
+}
 
-function Show-Tree($element, [int]$Depth = 0, [int]$Max = 9) {
-    if ($Depth -gt $Max) { return }
-    $c = $element.Current
-    Write-Host ('{0}{1} "{2}" [{3}] {4}' -f ('  ' * $Depth), $c.ControlType.ProgrammaticName, $c.Name, $c.ClassName, $c.AutomationId)
-    $n = 0
-    foreach ($k in $element.FindAll($Scope::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
-        if (++$n -gt 12) { break }
-        Show-Tree $k ($Depth + 1) $Max
+# The list inside $main (a WinForms one in taskschd.msc) with exactly $Count rows, or at least $AtLeast.
+function Find-List($main, [string]$Class, [int]$Count, [int]$AtLeast = 0) {
+    foreach ($h in [Win]::Inside($main, $Class)) {
+        $n = [Win]::Rows($h)
+        if (($Count -and $n -eq $Count) -or ($AtLeast -and $n -ge $AtLeast)) { return $h }
     }
 }
 
@@ -101,25 +110,21 @@ function Wait-Quiet($probe) {
     $probe.Stop()
 }
 
+# Both programs are driven with plain window messages: 0x100 / 0x24 is the Home key, which selects the first task.
 function Measure-Tasksched {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process $Exe -PassThru
     try {
-        $none = [IntPtr]::Zero; $rows = 0
-        while ($rows -lt 1) {
-            if ($sw.Elapsed.TotalSeconds -gt 60) { throw 'tasksched shows no task list' }
-            $main = [Win]::FindWindowEx($none, $none, 'TaskSchedMain', [NullString]::Value)
-            if ($main -ne $none) { $list = [Win]::GetDlgItem($main, 101); $rows = [Win]::Rows($list) }
-            if ($rows -lt 1) { Start-Sleep -Milliseconds 25 }
-        }
+        $main = Wait-For 'tasksched' { $h = [Win]::FindWindowEx($none, $none, 'TaskSchedMain', [NullString]::Value); if ($h -ne $none) { $h } }
+        $list = Wait-For 'the task list' { Find-List $main 'SysListView32' $rootTasks }
         $listMs = $sw.Elapsed.TotalMilliseconds
         Start-Sleep -Seconds 3
         $probe = New-Object FreezeProbe $main
-        [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null   # the Home key selects the first task
+        [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null
         $freeze = Wait-Quiet $probe
-        $events = [Win]::Rows([Win]::GetDlgItem($main, 102))
-        Write-Host ('  tasksched: list {0:N0} ms, longest freeze {1:N0} ms, {2} events shown' -f $listMs, $freeze, $events)
-        [pscustomobject]@{ List = $listMs; Freeze = $freeze; Events = $events }
+        $shown = [Win]::Rows([Win]::GetDlgItem($main, 102))
+        Write-Host ('  tasksched: list {0:N0} ms, longest freeze {1:N0} ms, {2} History events' -f $listMs, $freeze, $shown)
+        [pscustomobject]@{ List = $listMs; Freeze = $freeze }
     } finally {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
@@ -130,27 +135,32 @@ function Measure-BuiltIn {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process mmc.exe -ArgumentList 'taskschd.msc' -PassThru
     try {
-        $window = Wait-Element $A::RootElement (Where-Is $A::ProcessIdProperty $p.Id) 60 $Scope::Children
-        if (-not $window) { throw 'taskschd.msc shows no window' }
-        # It starts on an overview page, so ask for the library as soon as the tree has it.
-        $library = Wait-Element $window (Both (Where-Is $A::NameProperty 'Task Scheduler Library') (Where-Is $A::ControlTypeProperty $Type::TreeItem))
-        if (-not $library) { Show-Tree $window; throw 'taskschd.msc shows no Task Scheduler Library' }
+        $main = Wait-For 'taskschd.msc' { $h = [Win]::FindWindowEx($none, $none, 'MMCMainFrame', [NullString]::Value); if ($h -ne $none) { $h } }
+        # It starts on an overview page, so open Task Scheduler Library (the root's first child) as soon as it exists.
+        $tree = Wait-For 'the folder tree' { [Win]::Inside($main, 'SysTreeView32') | Select-Object -First 1 }
+        $library = Wait-For 'Task Scheduler Library' {
+            $top = [Win]::SendMessage($tree, 0x110A, $none, $none)                         # TVM_GETNEXTITEM, root
+            if ($top -ne $none) {
+                [Win]::SendMessage($tree, 0x1102, [IntPtr]2, $top) | Out-Null              # TVM_EXPAND
+                $child = [Win]::SendMessage($tree, 0x110A, [IntPtr]4, $top)                # its first child
+                if ($child -ne $none) { $child }
+            }
+        }
         $libraryMs = $sw.Elapsed.TotalMilliseconds
-        $library.GetCurrentPattern($Select).Select()
-        $row = Wait-Element $window $isTask
-        if (-not $row) { Show-Tree $window; throw 'taskschd.msc shows no task list' }
+        [Win]::SendMessage($tree, 0x110B, [IntPtr]9, $library) | Out-Null                  # TVM_SELECTITEM
+        $list = Wait-For 'the task list' { Find-List $main 'WindowsForms10.SysListView32' $rootTasks }
         $listMs = $sw.Elapsed.TotalMilliseconds
         Start-Sleep -Seconds 3
-        if ($DumpUi) { Show-Tree $window }
-        $probe = New-Object FreezeProbe ([IntPtr]$window.Current.NativeWindowHandle)
-        $row.GetCurrentPattern($Select).Select()
-        $tab = Wait-Element $window (Both (Where-Is $A::ControlTypeProperty $Type::TabItem) (New-Object System.Windows.Automation.OrCondition(
-                    (Where-Is $A::NameProperty 'History'), (Where-Is $A::NameProperty 'History (disabled)'))))
-        if (-not $tab) { Show-Tree $window; throw 'taskschd.msc shows no History tab' }
-        $tab.GetCurrentPattern($Select).Select()
+        if ($ShowWindows) { Show-Windows $main }
+        $probe = New-Object FreezeProbe $main
+        [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null
+        $tabs = Wait-For 'the task''s tabs' { [Win]::Inside($main, 'SysTabControl32') | Select-Object -First 1 }
+        $last = [int][Win]::SendMessage($tabs, 0x1304, $none, $none) - 1                   # TCM_GETITEMCOUNT
+        [Win]::SendMessage($tabs, 0x1330, [IntPtr]$last, $none) | Out-Null                 # TCM_SETCURFOCUS: History
         $freeze = Wait-Quiet $probe
-        if ($DumpUi) { Show-Tree $window }
-        Write-Host ('  taskschd.msc: library {0:N0} ms, list {1:N0} ms, longest freeze {2:N0} ms' -f $libraryMs, $listMs, $freeze)
+        if ($ShowWindows) { Show-Windows $main }
+        $shown = ([Win]::Inside($main, 'WindowsForms10.SysListView32') | ForEach-Object { [Win]::Rows($_) } | Measure-Object -Maximum).Maximum
+        Write-Host ('  taskschd.msc: library {0:N0} ms, list {1:N0} ms, longest freeze {2:N0} ms, {3} History events' -f $libraryMs, $listMs, $freeze, $shown)
         [pscustomobject]@{ List = $listMs; Freeze = $freeze }
     } finally {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
@@ -180,11 +190,11 @@ try {
     $events = (Get-WinEvent -ListLog $Log).RecordCount
     Write-Host "Ran $TaskName $n times. The History log has $events events."
 
+    $rootTasks = $root.GetTasks(1).Count
     $ours = @(); $stock = @()
     for ($i = 1; $i -le $Runs; $i++) {
         $stock += Measure-BuiltIn
         $ours += Measure-Tasksched
-        $script:DumpUi = $false
     }
 } finally {
     $root.DeleteTask($TaskName, 0)

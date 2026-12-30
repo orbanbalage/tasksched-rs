@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Read-only prototype of a fast Windows Task Scheduler front end.
+//! A fast Windows Task Scheduler front end.
 
 #[cfg(windows)]
 fn main() {

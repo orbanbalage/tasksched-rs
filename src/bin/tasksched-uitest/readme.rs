@@ -32,7 +32,7 @@ const SAMPLES: [(&str, &str, &str, usize); 6] = [
     ("Export calendar", WEEKLY, "exit 1", 1),
     ("Refresh photo index", WEEKLY, "ping -n 120 127.0.0.1", 1),
     ("Sync music to NAS", WEEKLY, "exit 0", 1),
-    ("Update dev tools", WEEKLY, "exit 0", 0),
+    ("Update dev tools", WEEKLY, "exit 0", 1),
 ];
 const WEEKLY: &str = "<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><Sunday/></DaysOfWeek></ScheduleByWeek>";
 

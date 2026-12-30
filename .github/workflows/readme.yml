@@ -29,7 +29,7 @@ jobs:
       - name: Compare with taskschd.msc
         shell: powershell
         run: |
-          $out = .\scripts\compare-schedulers.ps1 -DumpUi | Out-String
+          $out = .\scripts\compare-schedulers.ps1 -ShowWindows | Out-String
           Write-Host $out
           '```' + "`n" + $out + "`n" + '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 

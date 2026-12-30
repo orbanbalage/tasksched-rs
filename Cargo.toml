@@ -2,7 +2,7 @@
 name = "tasksched"
 version = "0.1.0"
 edition = "2024"
-description = "Fast, non-blocking front end for the Windows Task Scheduler (read-only prototype)"
+description = "Fast, non-blocking front end for the Windows Task Scheduler"
 license = "MIT"
 default-run = "tasksched"
 
