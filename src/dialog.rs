@@ -27,7 +27,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::definition::{ActionSpec, TaskSpec, Trigger, TriggerKind, TriggerSpec, WEEKDAYS};
+use crate::account::{AccountKind, LogonMode, Password, SERVICE_ACCOUNTS};
+use crate::definition::{ActionSpec, Saved, TaskSpec, Trigger, TriggerKind, TriggerSpec, WEEKDAYS};
 use crate::util::wide;
 
 /// Hands the edited task to the worker thread to save.
@@ -47,6 +48,8 @@ const ID_ACT_BROWSE: u16 = 322;
 const ID_ACT_ADD: u16 = 323;
 const ID_ACT_UPDATE: u16 = 324;
 const ID_LIMIT: u16 = 330;
+const ID_ACCOUNT: u16 = 340;
+const ID_LOGON: u16 = 341;
 
 const PAGES: [&str; 4] = ["General", "Triggers", "Actions", "Settings"];
 
@@ -60,7 +63,10 @@ struct Dlg {
     // General
     name: HWND,
     description: HWND,
+    account: HWND,
+    logon: HWND,
     password: HWND,
+    account_note: HWND,
     enabled: HWND,
     highest: HWND,
     hidden: HWND,
@@ -137,6 +143,15 @@ fn fit_scrollbar(edit: HWND) {
         ReleaseDC(Some(edit), dc);
         let fits = tm.tmHeight <= 0 || lines * tm.tmHeight <= rc.bottom - rc.top;
         let _ = ShowScrollBar(edit, SB_VERT, !fits);
+    }
+}
+
+fn add_item(combo: HWND, s: &str) {
+    let t = wide(s);
+    // SAFETY: `t` is NUL-terminated and outlives the call; the combo box
+    // copies the text.
+    unsafe {
+        SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(t.as_ptr() as isize)));
     }
 }
 
@@ -329,6 +344,24 @@ impl Builder {
             24,
             0,
         )
+    }
+
+    fn combo(&mut self, x: i32, y: i32, w: i32, style: i32, id: u16, items: &[&str]) -> HWND {
+        let cb = self.make(
+            WINDOW_EX_STYLE::default(),
+            WC_COMBOBOXW,
+            "",
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (style | CBS_AUTOHSCROLL) as u32,
+            x,
+            y,
+            w,
+            200,
+            id,
+        );
+        for s in items {
+            add_item(cb, s);
+        }
+        cb
     }
 
     fn check(&mut self, s: &str, x: i32, y: i32, w: i32, id: u16) -> HWND {
@@ -562,27 +595,46 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             0,
         );
         b.label("Run as:", x0, y0 + 172, 90);
-        b.label(
-            &format!("{}, {}", spec.user, spec.logon_label),
+        let mut accounts = vec![spec.run_as.user.as_str()];
+        for s in SERVICE_ACCOUNTS {
+            if !s.eq_ignore_ascii_case(accounts[0]) {
+                accounts.push(s);
+            }
+        }
+        let account = b.combo(
             x0 + 100,
-            y0 + 172,
+            y0 + 170,
             fw - 100,
+            CBS_DROPDOWN,
+            ID_ACCOUNT,
+            &accounts,
         );
-        b.label("Password:", x0, y0 + 206, 90);
-        let password = b.edit(x0 + 100, y0 + 206, 220, ES_PASSWORD as u32);
-        b.label(
-            if spec.needs_password {
-                "Needed to save a task that runs whether you are logged on or not."
-            } else {
-                "Not needed for this task."
-            },
-            x0 + 330,
-            y0 + 206,
-            fw - 330,
+        b.label("When:", x0, y0 + 206, 90);
+        let logon = b.combo(
+            x0 + 100,
+            y0 + 204,
+            fw - 100,
+            CBS_DROPDOWNLIST,
+            ID_LOGON,
+            &LogonMode::ALL.map(LogonMode::label),
         );
-        let enabled = b.check("Enabled", x0, y0 + 250, 300, 0);
-        let highest = b.check("Run with highest privileges", x0, y0 + 278, 300, 0);
-        let hidden = b.check("Hidden", x0, y0 + 306, 300, 0);
+        b.label("Password:", x0, y0 + 240, 90);
+        let password = b.edit(x0 + 100, y0 + 238, 220, ES_PASSWORD as u32);
+        // Two lines, for the longest note.
+        let account_note = b.make(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            "",
+            0,
+            x0 + 100,
+            y0 + 270,
+            fw - 100,
+            40,
+            0,
+        );
+        let enabled = b.check("Enabled", x0, y0 + 324, 300, 0);
+        let highest = b.check("Run with highest privileges", x0, y0 + 352, 300, 0);
+        let hidden = b.check("Hidden", x0, y0 + 380, 300, 0);
 
         // Triggers
         b.page = 1;
@@ -749,7 +801,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
             &spec.description.replace("\r\n", "\n").replace('\n', "\r\n"),
         );
         fit_scrollbar(description);
-        let _ = EnableWindow(password, spec.needs_password);
+        set_text(account, &spec.run_as.user);
         set_checked(enabled, spec.enabled);
         set_checked(highest, spec.highest);
         set_checked(hidden, spec.hidden);
@@ -772,7 +824,10 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
                 pages,
                 name,
                 description,
+                account,
+                logon,
                 password,
+                account_note,
                 enabled,
                 highest,
                 hidden,
@@ -799,6 +854,9 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
         });
         refresh_lists();
         on_kind_changed();
+        on_account_changed();
+        // Sizing an editable combo box selects its text; undo that.
+        SendMessageW(account, CB_SETEDITSEL, None, Some(LPARAM(0xFFFF)));
         show_page(0);
         let _ = EnableWindow(owner, false);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -897,6 +955,82 @@ fn on_kind_changed() {
         );
         for h in d.trig_days {
             let _ = EnableWindow(h, kind == TriggerKind::Weekly);
+        }
+    });
+}
+
+/// The account box's text. While an item is being picked from its list, the
+/// box itself still has the old text, so `picked` reads the item instead.
+fn account_text(cb: HWND, picked: bool) -> String {
+    if picked {
+        // SAFETY: the buffer has the length CB_GETLBTEXTLEN reports plus the
+        // NUL, and nothing changes the item between the two messages.
+        unsafe {
+            let i = WPARAM(SendMessageW(cb, CB_GETCURSEL, None, None).0 as usize);
+            let n = SendMessageW(cb, CB_GETLBTEXTLEN, Some(i), None).0;
+            if n >= 0 {
+                let mut buf = vec![0u16; n as usize + 1];
+                SendMessageW(
+                    cb,
+                    CB_GETLBTEXT,
+                    Some(i),
+                    Some(LPARAM(buf.as_mut_ptr() as isize)),
+                );
+                return String::from_utf16_lossy(&buf[..n as usize]);
+            }
+        }
+    }
+    text(cb)
+}
+
+fn on_account_edited(picked: bool) {
+    with_dlg(|d| d.spec.run_as.user = account_text(d.account, picked).trim().to_string());
+    on_account_changed();
+}
+
+fn on_logon_picked() {
+    with_dlg(|d| {
+        // SAFETY: CB_GETCURSEL carries no pointers.
+        let i = unsafe { SendMessageW(d.logon, CB_GETCURSEL, None, None) }.0;
+        if let Some(m) = usize::try_from(i).ok().and_then(|i| LogonMode::ALL.get(i)) {
+            d.spec.run_as.mode = *m;
+        }
+    });
+    on_account_changed();
+}
+
+/// Makes "When", the password box and the note fit the chosen account.
+fn on_account_changed() {
+    with_dlg(|d| {
+        let r = &d.spec.run_as;
+        let kind = r.kind();
+        // Built-in accounts and groups leave no choice of when: a fourth item
+        // says what applies, and goes away again with them.
+        let fixed = match kind {
+            AccountKind::User => None,
+            AccountKind::Service => Some("Whether anyone is logged on or not"),
+            AccountKind::Group => Some("Only when a member of the group is logged on"),
+        };
+        let extra = LogonMode::ALL.len();
+        let mode = LogonMode::ALL.iter().position(|m| *m == r.mode);
+        // SAFETY: CB_DELETESTRING and CB_SETCURSEL carry only integers;
+        // EnableWindow takes a handle and a flag.
+        unsafe {
+            SendMessageW(d.logon, CB_DELETESTRING, Some(WPARAM(extra)), None);
+            if let Some(s) = fixed {
+                add_item(d.logon, s);
+            }
+            let i = if fixed.is_some() {
+                extra
+            } else {
+                mode.unwrap_or(0)
+            };
+            SendMessageW(d.logon, CB_SETCURSEL, Some(WPARAM(i)), None);
+            let _ = EnableWindow(d.logon, fixed.is_none());
+            let _ = EnableWindow(d.password, r.needs_password());
+        }
+        if text(d.account_note) != r.note() {
+            set_text(d.account_note, r.note());
         }
     });
 }
@@ -1140,7 +1274,12 @@ fn submit() {
             s.name = text(d.name).trim().to_string();
         }
         s.description = text(d.description);
-        s.password = text(d.password);
+        s.run_as.user = text(d.account).trim().to_string();
+        s.run_as.password = Password::new(if s.run_as.needs_password() {
+            text(d.password)
+        } else {
+            String::new()
+        });
         s.enabled = checked(d.enabled);
         s.highest = checked(d.highest);
         s.hidden = checked(d.hidden);
@@ -1168,7 +1307,9 @@ fn submit() {
             Some("The name can't contain \\ / : * ? \" < > |")
         } else if s.actions.is_empty() {
             Some("Add at least one action on the Actions tab.")
-        } else if s.needs_password && s.password.is_empty() {
+        } else if s.run_as.user.is_empty() {
+            Some("Enter the account to run the task as on the General tab.")
+        } else if s.run_as.needs_password() && s.run_as.password.is_empty() {
             Some("Enter the account password on the General tab to save this task.")
         } else {
             None
@@ -1191,9 +1332,14 @@ fn submit() {
 
 /// The worker's answer to a save: close on success, otherwise show why and
 /// keep the dialog (and the user's edits) open.
-pub fn on_saved(result: &Result<String, String>) {
+pub fn on_saved(result: &Result<Saved, String>) {
     match result {
-        Ok(_) => close(),
+        Ok(saved) => {
+            if let Some(w) = saved.warning {
+                message(w, MB_ICONWARNING);
+            }
+            close();
+        }
         Err(e) => {
             // SAFETY: EnableWindow takes a handle and a flag.
             with_dlg(|d| unsafe {
@@ -1207,15 +1353,7 @@ pub fn on_saved(result: &Result<String, String>) {
                     },
                 );
             });
-            let hint = if e.to_lowercase().contains("access") {
-                "\n\nTry running as administrator."
-            } else {
-                ""
-            };
-            message(
-                &format!("Could not save the task:\n{e}{hint}"),
-                MB_ICONERROR,
-            );
+            message(&format!("Could not save the task:\n{e}"), MB_ICONERROR);
         }
     }
 }
@@ -1259,13 +1397,18 @@ pub fn handle_escape(msg: &MSG) -> bool {
     if !inside {
         return false; // e.g. a date picker's calendar popup
     }
-    let (kind, date) = with_dlg(|d| (d.trig_kind, d.trig_date)).unwrap_or_default();
+    let Some((combos, date)) = with_dlg(|d| ([d.trig_kind, d.account, d.logon], d.trig_date))
+    else {
+        return false;
+    };
     // An open drop-down list or calendar closes first; the dialog stays.
     // The date picker keeps the keyboard focus while its calendar is open.
     // SAFETY: CB_GETDROPPEDSTATE and DTM_GETMONTHCAL carry no pointers.
     let (list_open, calendar_open) = unsafe {
         (
-            SendMessageW(kind, CB_GETDROPPEDSTATE, None, None).0 != 0,
+            combos
+                .iter()
+                .any(|c| SendMessageW(*c, CB_GETDROPPEDSTATE, None, None).0 != 0),
             SendMessageW(date, DTM_GETMONTHCAL, None, None).0 != 0,
         )
     };
@@ -1357,6 +1500,9 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ID_TRIG_UPDATE => add_or_update_trigger(true),
                     ID_TRIG_DELETE => delete_selected(true),
                     ID_TRIG_KIND if code == CBN_SELCHANGE => on_kind_changed(),
+                    ID_ACCOUNT if code == CBN_SELCHANGE => on_account_edited(true),
+                    ID_ACCOUNT if code == CBN_EDITCHANGE => on_account_edited(false),
+                    ID_LOGON if code == CBN_SELCHANGE => on_logon_picked(),
                     ID_ACT_DELETE => delete_selected(false),
                     ID_ACT_ADD => add_or_update_action(false),
                     ID_ACT_UPDATE => add_or_update_action(true),

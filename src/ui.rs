@@ -95,7 +95,7 @@ struct SpecMsg {
 }
 /// (task path, file) on success.
 struct ExportedMsg(Result<(String, PathBuf), String>);
-struct SavedMsg(Result<String, String>);
+struct SavedMsg(Result<definition::Saved, String>);
 
 struct TasksMsg(Result<TaskList, String>);
 struct ActionMsg {
@@ -647,7 +647,7 @@ fn service_worker(hwnd: isize, rx: Receiver<Cmd>) {
             }
             Cmd::Save(spec) => {
                 let r = match &svc {
-                    Some(s) => definition::save(s, &spec).map_err(|e| e.message().to_string()),
+                    Some(s) => definition::save(s, &spec),
                     None => Err("Could not connect to the Task Scheduler service".to_string()),
                 };
                 post(hwnd, UiMsg::Saved(SavedMsg(r)));
@@ -1738,9 +1738,9 @@ fn on_spec(msg: SpecMsg) {
 
 fn on_saved(msg: SavedMsg) {
     dialog::on_saved(&msg.0);
-    if let Ok(path) = &msg.0 {
+    if let Ok(saved) = &msg.0 {
         with_state(|s| {
-            s.tasks_status = format!("Saved {path}");
+            s.tasks_status = format!("Saved {}", saved.path);
             // Force a full reload so a new task (or folder) shows up right away.
             s.reload_pending = false;
         });
