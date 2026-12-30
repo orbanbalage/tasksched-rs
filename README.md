@@ -76,8 +76,8 @@ wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 | Run, end, enable, disable, delete | ✅ | ✅ |
 | Create and edit tasks, XML import and export | ✅ | ✅ |
 | Filter History as you type | ✅ | ❌ |
-| Change an existing trigger | ✅ | ✅ |
-| Add or change on-event and on-idle triggers | ❌ existing ones are kept | ✅ |
+| Triggers by time, day, week or month, at log on, at startup, on an event, on idle | ✅ | ✅ |
+| Triggers at task creation and on session changes | ❌ existing ones are kept | ✅ |
 | Change the account a task runs as | ❌ | ✅ |
 | Full text of a History event | ❌ | ✅ |
 | Other computers | ❌ | ✅ |
