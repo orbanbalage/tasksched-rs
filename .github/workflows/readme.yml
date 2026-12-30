@@ -1,0 +1,55 @@
+# The numbers and the picture in the README, taken on a clean Windows machine: compares tasksched with the built-in
+# Task Scheduler and takes the main window's screenshot. Start it by hand from the Actions tab; pull requests that
+# touch these files run it too.
+name: Readme numbers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/project-thread-iq741e]
+  pull_request:
+    paths:
+      - .github/workflows/readme.yml
+      - scripts/compare-schedulers.ps1
+      - src/bin/tasksched-uitest/readme.rs
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --bin tasksched
+      - name: Compare with taskschd.msc
+        shell: powershell
+        run: |
+          $out = .\scripts\compare-schedulers.ps1 -DumpUi | Out-String
+          Write-Host $out
+          '```' + "`n" + $out + "`n" + '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+  screenshot:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --features uitest --bin tasksched --bin tasksched-uitest
+      - name: Take the screenshot
+        shell: powershell
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { Write-Host "resolution: $_" }
+          & target\release\tasksched-uitest.exe --readme-shot
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: main-window
+          path: target/uitest/**/*.png
+          if-no-files-found: error

@@ -1,0 +1,94 @@
+# Builds tasksched.exe and publishes it as a GitHub release.
+#
+# To release: raise `version` in Cargo.toml (and Cargo.lock) and merge that to main. If the version has no release
+# yet, this creates the tag v<version> and the release. Pull requests that touch these files only do a dry run.
+#
+# The file name has no version in it, so this link always gets the newest release:
+# https://github.com/orbanbalage/tasksched-rs/releases/latest/download/tasksched.exe
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, .github/workflows/release.yml]
+  pull_request:
+    paths: [Cargo.toml, .github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the version from Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'tasksched').version
+          if (-not $version) { throw 'No version found for tasksched' }
+          "version=$version" | Out-File $env:GITHUB_OUTPUT -Append
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked --bin tasksched
+      - name: Smoke test the app (launch, load the tasks, close)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target\release\tasksched.exe -PassThru
+          $null = $p.Handle   # keeps the exit code readable
+          Start-Sleep -Seconds 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "It exited on its own with code $($p.ExitCode)" }
+          if ($p.MainWindowTitle -notlike 'Task Scheduler*' -or -not $p.Responding) { throw "No working window: '$($p.MainWindowTitle)'" }
+          $null = $p.CloseMainWindow()
+          if (-not $p.WaitForExit(10000)) { $p.Kill(); throw 'It did not close' }
+          if ($p.ExitCode -ne 0) { throw "Exit code $($p.ExitCode)" }
+          Write-Host 'Started, showed its window and closed cleanly.'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tasksched
+          path: target/release/tasksched.exe
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tasksched
+      - name: Create the release (dry run on pull requests)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.build.outputs.version }}
+          DRY_RUN: ${{ github.event_name == 'pull_request' }}
+        run: |
+          ls -l tasksched.exe
+          sha256sum tasksched.exe
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released. Raise the version in Cargo.toml to publish a new one." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run: merging this publishes $TAG." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat > notes.md <<'NOTES'
+          Download **tasksched.exe** below and run it. There is no installer and nothing else to install. It needs 64-bit Windows 10 or later.
+
+          The file is not code-signed, so Windows may show "Windows protected your PC" the first time. Choose **More info**, then **Run anyway**.
+          NOTES
+          gh release create "$TAG" tasksched.exe --target "$GITHUB_SHA" --title "tasksched $TAG" --notes-file notes.md --generate-notes
