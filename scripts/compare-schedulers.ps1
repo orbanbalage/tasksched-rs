@@ -19,15 +19,22 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders
-# PowerShell doesn't load these by itself, and without them the classic Win32 lists show no rows.
-$providers = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'UIAutomationClientsideProviders' }
-[System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($providers.GetName())
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+public static class Win {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    /// LVM_GETITEMCOUNT
+    public static int Rows(IntPtr list) { return (int)SendMessage(list, 0x1004, IntPtr.Zero, IntPtr.Zero); }
+}
 /// Sends WM_NULL to a window over and over and remembers the slowest answer.
 public class FreezeProbe {
     [DllImport("user32.dll")]
@@ -50,7 +57,7 @@ public class FreezeProbe {
 }
 '@
 
-$TaskName = 'TaskschedBench'
+$TaskName = '!TaskschedBench'   # sorts first in both task lists
 $Log = 'Microsoft-Windows-TaskScheduler/Operational'
 $A = [System.Windows.Automation.AutomationElement]
 $Scope = [System.Windows.Automation.TreeScope]
@@ -84,43 +91,66 @@ function Show-Tree($element, [int]$Depth = 0, [int]$Max = 9) {
     }
 }
 
-# Starts one of the two programs, opens the task list, then the bench task's History.
-function Measure-One([bool]$BuiltIn) {
+# Watches the window until it has answered promptly for 5 seconds in a row; returns its longest freeze in ms.
+function Wait-Quiet($probe) {
+    $watch = [Diagnostics.Stopwatch]::StartNew(); $quiet = 0
+    while ($watch.Elapsed.TotalSeconds -lt $WatchSeconds -and $quiet -lt 50) {
+        Start-Sleep -Milliseconds 100
+        if ($probe.Waiting) { $quiet = 0 } else { $quiet++ }
+    }
+    $probe.Stop()
+}
+
+function Measure-Tasksched {
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    if ($BuiltIn) { $p = Start-Process mmc.exe -ArgumentList 'taskschd.msc' -PassThru }
-    else { $p = Start-Process $Exe -PassThru }
+    $p = Start-Process $Exe -PassThru
+    try {
+        $none = [IntPtr]::Zero; $rows = 0
+        while ($rows -lt 1) {
+            if ($sw.Elapsed.TotalSeconds -gt 60) { throw 'tasksched shows no task list' }
+            $main = [Win]::FindWindowEx($none, $none, 'TaskSchedMain', [NullString]::Value)
+            if ($main -ne $none) { $list = [Win]::GetDlgItem($main, 101); $rows = [Win]::Rows($list) }
+            if ($rows -lt 1) { Start-Sleep -Milliseconds 25 }
+        }
+        $listMs = $sw.Elapsed.TotalMilliseconds
+        Start-Sleep -Seconds 3
+        $probe = New-Object FreezeProbe $main
+        [Win]::PostMessage($list, 0x100, [IntPtr]0x24, $none) | Out-Null   # the Home key selects the first task
+        $freeze = Wait-Quiet $probe
+        $events = [Win]::Rows([Win]::GetDlgItem($main, 102))
+        Write-Host ('  tasksched: list {0:N0} ms, longest freeze {1:N0} ms, {2} events shown' -f $listMs, $freeze, $events)
+        [pscustomobject]@{ List = $listMs; Freeze = $freeze; Events = $events }
+    } finally {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+}
+
+function Measure-BuiltIn {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $p = Start-Process mmc.exe -ArgumentList 'taskschd.msc' -PassThru
     try {
         $window = Wait-Element $A::RootElement (Where-Is $A::ProcessIdProperty $p.Id) 60 $Scope::Children
-        if (-not $window) { throw 'no window' }
-        $windowMs = $sw.Elapsed.TotalMilliseconds
-        if ($BuiltIn) {
-            # It starts on an overview page, so ask for the library as soon as the tree has it.
-            $library = Wait-Element $window (Both (Where-Is $A::NameProperty 'Task Scheduler Library') (Where-Is $A::ControlTypeProperty $Type::TreeItem))
-            if (-not $library) { if ($DumpUi) { Show-Tree $window }; throw 'no Task Scheduler Library' }
-            $library.GetCurrentPattern($Select).Select()
-        }
+        if (-not $window) { throw 'taskschd.msc shows no window' }
+        # It starts on an overview page, so ask for the library as soon as the tree has it.
+        $library = Wait-Element $window (Both (Where-Is $A::NameProperty 'Task Scheduler Library') (Where-Is $A::ControlTypeProperty $Type::TreeItem))
+        if (-not $library) { Show-Tree $window; throw 'taskschd.msc shows no Task Scheduler Library' }
+        $libraryMs = $sw.Elapsed.TotalMilliseconds
+        $library.GetCurrentPattern($Select).Select()
         $row = Wait-Element $window $isTask
-        if (-not $row) { if ($DumpUi) { Show-Tree $window }; throw 'no task list' }
+        if (-not $row) { Show-Tree $window; throw 'taskschd.msc shows no task list' }
         $listMs = $sw.Elapsed.TotalMilliseconds
-        Write-Host ('  {0}: window {1:N0} ms, list {2:N0} ms' -f $p.ProcessName, $windowMs, $listMs)
         Start-Sleep -Seconds 3
         if ($DumpUi) { Show-Tree $window }
-
         $probe = New-Object FreezeProbe ([IntPtr]$window.Current.NativeWindowHandle)
         $row.GetCurrentPattern($Select).Select()
-        if ($BuiltIn) {
-            $tab = Wait-Element $window (Both (Where-Is $A::ControlTypeProperty $Type::TabItem) (New-Object System.Windows.Automation.PropertyCondition($A::NameProperty, 'History')))
-            if (-not $tab) { $probe.Stop() | Out-Null; throw 'no History tab' }
-            $tab.GetCurrentPattern($Select).Select()
-        }
-        # Until the window has answered promptly for 5 seconds in a row.
-        $watch = [Diagnostics.Stopwatch]::StartNew(); $quiet = 0
-        while ($watch.Elapsed.TotalSeconds -lt $WatchSeconds -and $quiet -lt 50) {
-            Start-Sleep -Milliseconds 100
-            if ($probe.Waiting) { $quiet = 0 } else { $quiet++ }
-        }
-        $freeze = $probe.Stop()
+        $tab = Wait-Element $window (Both (Where-Is $A::ControlTypeProperty $Type::TabItem) (New-Object System.Windows.Automation.OrCondition(
+                    (Where-Is $A::NameProperty 'History'), (Where-Is $A::NameProperty 'History (disabled)'))))
+        if (-not $tab) { Show-Tree $window; throw 'taskschd.msc shows no History tab' }
+        $tab.GetCurrentPattern($Select).Select()
+        $freeze = Wait-Quiet $probe
         if ($DumpUi) { Show-Tree $window }
+        Write-Host ('  taskschd.msc: library {0:N0} ms, list {1:N0} ms, longest freeze {2:N0} ms' -f $libraryMs, $listMs, $freeze)
         [pscustomobject]@{ List = $listMs; Freeze = $freeze }
     } finally {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
@@ -152,8 +182,8 @@ try {
 
     $ours = @(); $stock = @()
     for ($i = 1; $i -le $Runs; $i++) {
-        $stock += Measure-One $true
-        $ours += Measure-One $false
+        $stock += Measure-BuiltIn
+        $ours += Measure-Tasksched
         $script:DumpUi = $false
     }
 } finally {
