@@ -12,7 +12,7 @@ permissions:
 jobs:
   run-as:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -26,11 +26,11 @@ jobs:
           net user $env:TASKSCHED_TEST_USER $env:TASKSCHED_TEST_PASSWORD /add
           if ($LASTEXITCODE -ne 0) { throw 'Could not make the test account' }
           cargo test --locked --lib --test run_as -- --include-ignored --nocapture
-      - name: Click through the run-as fields
+      - name: Click through the whole app
         shell: pwsh
-        run: cargo uitest --only=account --throwaway-account
+        run: cargo uitest --quick --throwaway-account
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: run-as-screens
+          name: uitest
           path: target/uitest
