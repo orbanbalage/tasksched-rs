@@ -11,6 +11,7 @@ use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
 use windows::core::{BSTR, Interface, Result};
 
 use crate::tasks::{split_path, variant_i32};
+use crate::util::{boundary_to_local, local_to_utc_boundary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerKind {
@@ -51,8 +52,9 @@ impl TriggerKind {
 /// Weekday bits as Task Scheduler uses them: Sunday = 1 … Saturday = 64.
 pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+/// The parts of a trigger that the dialog can edit.
 #[derive(Clone, Debug)]
-pub struct NewTrigger {
+pub struct Trigger {
     pub kind: TriggerKind,
     /// Local time, `YYYY-MM-DDTHH:MM:SS`.
     pub start: String,
@@ -61,24 +63,84 @@ pub struct NewTrigger {
     pub days_of_week: i16,
 }
 
+impl Trigger {
+    fn summary(&self) -> String {
+        describe(self.kind, &self.start, self.interval, self.days_of_week)
+    }
+
+    /// Whether both mean the same, ignoring fields their type doesn't use.
+    fn same_as(&self, other: &Trigger) -> bool {
+        self.kind == other.kind
+            && (!self.kind.has_start() || self.start == other.start)
+            && match self.kind {
+                TriggerKind::Daily => self.interval == other.interval,
+                TriggerKind::Weekly => {
+                    self.interval == other.interval && self.days_of_week == other.days_of_week
+                }
+                _ => true,
+            }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExistingTrigger {
+    /// 1-based index of the trigger in the task.
+    pub index: i32,
+    summary: String,
+    enabled: bool,
+    /// `None` for types the dialog can't edit (monthly, on an event, ...).
+    fields: Option<Trigger>,
+    /// Whether `fields` was changed; if not, saving leaves it alone.
+    edited: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum TriggerSpec {
-    /// A trigger already in the task, kept as is (1-based index).
-    Existing {
-        index: i32,
-        summary: String,
-    },
-    New(NewTrigger),
+    /// A trigger already in the task.
+    Existing(ExistingTrigger),
+    New(Trigger),
 }
 
 impl TriggerSpec {
     pub fn summary(&self) -> String {
         match self {
-            TriggerSpec::Existing { summary, .. } => summary.clone(),
-            TriggerSpec::New(t) => describe(t.kind, &t.start, t.interval, t.days_of_week),
+            TriggerSpec::Existing(e) => e.summary.clone(),
+            TriggerSpec::New(t) => t.summary(),
         }
     }
+
+    /// The editable fields, or `None` if this type can't be edited.
+    pub fn fields(&self) -> Option<&Trigger> {
+        match self {
+            TriggerSpec::Existing(e) => e.fields.as_ref(),
+            TriggerSpec::New(t) => Some(t),
+        }
+    }
+
+    /// Replaces the editable fields. Returns false if this type can't be
+    /// edited.
+    pub fn update(&mut self, new: Trigger) -> bool {
+        match self {
+            TriggerSpec::New(t) => *t = new,
+            TriggerSpec::Existing(e) => {
+                let Some(old) = &mut e.fields else {
+                    return false;
+                };
+                if !old.same_as(&new) {
+                    e.summary = new.summary();
+                    if !e.enabled {
+                        e.summary.push_str(DISABLED);
+                    }
+                    *old = new;
+                    e.edited = true;
+                }
+            }
+        }
+        true
+    }
 }
+
+const DISABLED: &str = " (disabled)";
 
 #[derive(Clone, Debug, Default)]
 pub struct ActionSpec {
@@ -247,30 +309,53 @@ fn describe(kind: TriggerKind, start: &str, interval: i16, days: i16) -> String 
     }
 }
 
-fn summarize_trigger(t: &ITrigger) -> String {
+/// Reads the fields the dialog can edit, or `None` if it can't edit this
+/// trigger.
+fn read_trigger(t: &ITrigger) -> Option<Trigger> {
     // SAFETY: COM calls on a live ITrigger; out-params are locals that outlive each call, and cast() checks the interface before use.
     unsafe {
         let mut ty = TASK_TRIGGER_TYPE2::default();
+        t.Type(&raw mut ty).ok()?;
+        let kind = match ty {
+            TASK_TRIGGER_TIME => TriggerKind::OneTime,
+            TASK_TRIGGER_DAILY => TriggerKind::Daily,
+            TASK_TRIGGER_WEEKLY => TriggerKind::Weekly,
+            TASK_TRIGGER_LOGON => TriggerKind::Logon,
+            TASK_TRIGGER_BOOT => TriggerKind::Startup,
+            _ => return None,
+        };
+        let start = if kind.has_start() {
+            boundary_to_local(&get_bstr(|p| t.StartBoundary(p)))?.0
+        } else {
+            String::new()
+        };
+        let (mut interval, mut days_of_week) = (1i16, 0i16);
+        if kind == TriggerKind::Daily {
+            let d = t.cast::<IDailyTrigger>().ok()?;
+            d.DaysInterval(&raw mut interval).ok()?;
+        } else if kind == TriggerKind::Weekly {
+            let w = t.cast::<IWeeklyTrigger>().ok()?;
+            w.WeeksInterval(&raw mut interval).ok()?;
+            w.DaysOfWeek(&raw mut days_of_week).ok()?;
+        }
+        Some(Trigger {
+            kind,
+            start,
+            interval,
+            days_of_week,
+        })
+    }
+}
+
+fn existing_trigger(index: i32, t: &ITrigger) -> ExistingTrigger {
+    let fields = read_trigger(t);
+    // SAFETY: COM calls on a live ITrigger; out-params are locals that outlive each call, and cast() checks the interface before use.
+    let (mut summary, enabled) = unsafe {
+        let mut ty = TASK_TRIGGER_TYPE2::default();
         let _ = t.Type(&raw mut ty);
         let start = get_bstr(|p| t.StartBoundary(p));
-        let mut s = match ty {
-            TASK_TRIGGER_TIME => describe(TriggerKind::OneTime, &start, 1, 0),
-            TASK_TRIGGER_DAILY => {
-                let mut n = 1i16;
-                if let Ok(d) = t.cast::<IDailyTrigger>() {
-                    let _ = d.DaysInterval(&raw mut n);
-                }
-                describe(TriggerKind::Daily, &start, n, 0)
-            }
-            TASK_TRIGGER_WEEKLY => {
-                let (mut n, mut days) = (1i16, 0i16);
-                if let Ok(w) = t.cast::<IWeeklyTrigger>() {
-                    let _ = w.WeeksInterval(&raw mut n);
-                    let _ = w.DaysOfWeek(&raw mut days);
-                }
-                describe(TriggerKind::Weekly, &start, n, days)
-            }
-            TASK_TRIGGER_LOGON => {
+        let summary = match (ty, &fields) {
+            (TASK_TRIGGER_LOGON, _) => {
                 let user = t
                     .cast::<ILogonTrigger>()
                     .map(|l| get_bstr(|p| l.UserId(p)))
@@ -281,21 +366,197 @@ fn summarize_trigger(t: &ITrigger) -> String {
                     format!("At log on of {user}")
                 }
             }
-            TASK_TRIGGER_BOOT => "At startup".into(),
-            TASK_TRIGGER_MONTHLY | TASK_TRIGGER_MONTHLYDOW => {
+            (_, Some(f)) => f.summary(),
+            (TASK_TRIGGER_MONTHLY | TASK_TRIGGER_MONTHLYDOW, _) => {
                 format!("Monthly, from {}", start.replace('T', " "))
             }
-            TASK_TRIGGER_EVENT => "On an event".into(),
-            TASK_TRIGGER_IDLE => "On idle".into(),
-            TASK_TRIGGER_REGISTRATION => "At task creation/modification".into(),
-            TASK_TRIGGER_SESSION_STATE_CHANGE => "On session connect/disconnect/lock/unlock".into(),
+            (TASK_TRIGGER_EVENT, _) => "On an event".into(),
+            (TASK_TRIGGER_IDLE, _) => "On idle".into(),
+            (TASK_TRIGGER_REGISTRATION, _) => "At task creation/modification".into(),
+            (TASK_TRIGGER_SESSION_STATE_CHANGE, _) => {
+                "On session connect/disconnect/lock/unlock".into()
+            }
             _ => "Custom trigger".into(),
         };
-        if !get_bool(|p| t.Enabled(p)) {
-            s.push_str(" (disabled)");
-        }
-        s
+        (summary, get_bool(|p| t.Enabled(p)))
+    };
+    if !enabled {
+        summary.push_str(DISABLED);
     }
+    ExistingTrigger {
+        index,
+        summary,
+        enabled,
+        fields,
+        edited: false,
+    }
+}
+
+/// Writes the edited fields to a trigger of the same type. Values that didn't
+/// change are left exactly as they were.
+fn write_trigger(trig: &ITrigger, t: &Trigger, utc: bool) -> Result<()> {
+    let old = read_trigger(trig);
+    let old = old.as_ref();
+    // SAFETY: COM calls on a live ITrigger with owned BSTR arguments; cast() checks each interface.
+    unsafe {
+        if t.kind.has_start() && old.is_none_or(|o| o.start != t.start) {
+            let start = utc
+                .then(|| local_to_utc_boundary(&t.start))
+                .flatten()
+                .unwrap_or_else(|| t.start.clone());
+            trig.SetStartBoundary(&BSTR::from(start))?;
+        }
+        match t.kind {
+            TriggerKind::Daily => trig
+                .cast::<IDailyTrigger>()?
+                .SetDaysInterval(t.interval.max(1))?,
+            TriggerKind::Weekly => {
+                let w = trig.cast::<IWeeklyTrigger>()?;
+                w.SetWeeksInterval(t.interval.max(1))?;
+                w.SetDaysOfWeek(if t.days_of_week == 0 {
+                    2
+                } else {
+                    t.days_of_week
+                })?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn create_trigger(tc: &ITriggerCollection, t: &Trigger, utc: bool, user: &str) -> Result<ITrigger> {
+    let ty = match t.kind {
+        TriggerKind::OneTime => TASK_TRIGGER_TIME,
+        TriggerKind::Daily => TASK_TRIGGER_DAILY,
+        TriggerKind::Weekly => TASK_TRIGGER_WEEKLY,
+        TriggerKind::Logon => TASK_TRIGGER_LOGON,
+        TriggerKind::Startup => TASK_TRIGGER_BOOT,
+    };
+    // SAFETY: COM calls on a live collection and the trigger it returned, with owned BSTR arguments; cast() checks the interface.
+    unsafe {
+        let trig = tc.Create(ty)?;
+        write_trigger(&trig, t, utc)?;
+        // "At log on of <this user>" works without admin rights; "any user"
+        // needs them.
+        if t.kind == TriggerKind::Logon && !user.is_empty() {
+            trig.cast::<ILogonTrigger>()?.SetUserId(&BSTR::from(user))?;
+        }
+        Ok(trig)
+    }
+}
+
+/// The random delay of a trigger with a start time, or the fixed delay of
+/// an "at log on" or "at startup" trigger.
+fn delay(t: &ITrigger) -> String {
+    // SAFETY: COM getters on interfaces that cast() checked; get_bstr's out-param outlives each call.
+    unsafe {
+        if let Ok(t) = t.cast::<ITimeTrigger>() {
+            get_bstr(|p| t.RandomDelay(p))
+        } else if let Ok(t) = t.cast::<IDailyTrigger>() {
+            get_bstr(|p| t.RandomDelay(p))
+        } else if let Ok(t) = t.cast::<IWeeklyTrigger>() {
+            get_bstr(|p| t.RandomDelay(p))
+        } else if let Ok(t) = t.cast::<ILogonTrigger>() {
+            get_bstr(|p| t.Delay(p))
+        } else if let Ok(t) = t.cast::<IBootTrigger>() {
+            get_bstr(|p| t.Delay(p))
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Carries over what the dialog doesn't show when an edit changes a
+/// trigger's type, which needs a new trigger object.
+fn copy_hidden_settings(from: &ITrigger, to: &ITrigger, same_delay: bool) -> Result<()> {
+    // SAFETY: COM calls on two live triggers with owned BSTR arguments; get_bstr's and get_bool's out-params outlive each call.
+    unsafe {
+        to.SetEnabled(vb(get_bool(|p| from.Enabled(p))))?;
+        let id = get_bstr(|p| from.Id(p));
+        if !id.is_empty() {
+            to.SetId(&BSTR::from(id))?;
+        }
+        let end = get_bstr(|p| from.EndBoundary(p));
+        if !end.is_empty() {
+            to.SetEndBoundary(&BSTR::from(end))?;
+        }
+        let limit = get_bstr(|p| from.ExecutionTimeLimit(p));
+        if !limit.is_empty() {
+            to.SetExecutionTimeLimit(&BSTR::from(limit))?;
+        }
+        let old = from.Repetition()?;
+        let interval = get_bstr(|p| old.Interval(p));
+        if !interval.is_empty() {
+            let new = to.Repetition()?;
+            new.SetInterval(&BSTR::from(interval))?;
+            let duration = get_bstr(|p| old.Duration(p));
+            if !duration.is_empty() {
+                new.SetDuration(&BSTR::from(duration))?;
+            }
+            new.SetStopAtDurationEnd(vb(get_bool(|p| old.StopAtDurationEnd(p))))?;
+        }
+        let d = delay(from);
+        if same_delay && !d.is_empty() {
+            let d = BSTR::from(d);
+            if let Ok(t) = to.cast::<ITimeTrigger>() {
+                t.SetRandomDelay(&d)?;
+            } else if let Ok(t) = to.cast::<IDailyTrigger>() {
+                t.SetRandomDelay(&d)?;
+            } else if let Ok(t) = to.cast::<IWeeklyTrigger>() {
+                t.SetRandomDelay(&d)?;
+            } else if let Ok(t) = to.cast::<ILogonTrigger>() {
+                t.SetDelay(&d)?;
+            } else if let Ok(t) = to.cast::<IBootTrigger>() {
+                t.SetDelay(&d)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes the definition's triggers match the dialog's list.
+fn save_triggers(def: &ITaskDefinition, triggers: &[TriggerSpec], user: &str) -> Result<()> {
+    // SAFETY: COM calls on a live definition and its own trigger collection; out-params and arguments are locals that outlive each call.
+    unsafe {
+        let tc = def.Triggers()?;
+        let mut n = 0;
+        tc.Count(&raw mut n)?;
+        // Edit and add first: new triggers go to the end of the collection,
+        // so the existing ones keep their indexes until we remove some.
+        let mut keep = Vec::new();
+        for spec in triggers {
+            let e = match spec {
+                TriggerSpec::New(t) => {
+                    create_trigger(&tc, t, false, user)?;
+                    continue;
+                }
+                TriggerSpec::Existing(e) => e,
+            };
+            let (true, Some(new)) = (e.edited, &e.fields) else {
+                keep.push(e.index);
+                continue;
+            };
+            let trig = tc.get_Item(e.index)?;
+            let start = get_bstr(|p| trig.StartBoundary(p));
+            let utc = boundary_to_local(&start).is_some_and(|(_, zoned)| zoned);
+            let old_kind = read_trigger(&trig).map(|t| t.kind);
+            if old_kind == Some(new.kind) {
+                write_trigger(&trig, new, utc)?;
+                keep.push(e.index);
+            } else {
+                let replacement = create_trigger(&tc, new, utc, user)?;
+                let same_delay = old_kind.is_some_and(|k| k.has_start() == new.kind.has_start());
+                copy_hidden_settings(&trig, &replacement, same_delay)?;
+            }
+        }
+        for i in (1..=n).rev() {
+            if !keep.contains(&i) {
+                tc.Remove(&variant_i32(i))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn logon_label(t: TASK_LOGON_TYPE) -> &'static str {
@@ -424,10 +685,7 @@ fn spec_from_definition(
         tc.Count(&raw mut n)?;
         for i in 1..=n {
             if let Ok(t) = tc.get_Item(i) {
-                triggers.push(TriggerSpec::Existing {
-                    index: i,
-                    summary: summarize_trigger(&t),
-                });
+                triggers.push(TriggerSpec::Existing(existing_trigger(i, &t)));
             }
         }
 
@@ -529,57 +787,7 @@ pub fn save(svc: &ITaskService, spec: &TaskSpec) -> Result<String> {
             st.SetExecutionTimeLimit(&BSTR::from(limit))?;
         }
 
-        // Triggers: drop removed ones (highest index first), then add new.
-        let tc = def.Triggers()?;
-        let mut n = 0;
-        tc.Count(&raw mut n)?;
-        let keep: Vec<i32> = spec
-            .triggers
-            .iter()
-            .filter_map(|t| match t {
-                TriggerSpec::Existing { index, .. } => Some(*index),
-                _ => None,
-            })
-            .collect();
-        for i in (1..=n).rev() {
-            if !keep.contains(&i) {
-                tc.Remove(&variant_i32(i))?;
-            }
-        }
-        for t in &spec.triggers {
-            let TriggerSpec::New(t) = t else { continue };
-            let ty = match t.kind {
-                TriggerKind::OneTime => TASK_TRIGGER_TIME,
-                TriggerKind::Daily => TASK_TRIGGER_DAILY,
-                TriggerKind::Weekly => TASK_TRIGGER_WEEKLY,
-                TriggerKind::Logon => TASK_TRIGGER_LOGON,
-                TriggerKind::Startup => TASK_TRIGGER_BOOT,
-            };
-            let trig = tc.Create(ty)?;
-            if t.kind.has_start() {
-                trig.SetStartBoundary(&BSTR::from(t.start.as_str()))?;
-            }
-            match t.kind {
-                TriggerKind::Daily => trig
-                    .cast::<IDailyTrigger>()?
-                    .SetDaysInterval(t.interval.max(1))?,
-                TriggerKind::Weekly => {
-                    let w = trig.cast::<IWeeklyTrigger>()?;
-                    w.SetWeeksInterval(t.interval.max(1))?;
-                    w.SetDaysOfWeek(if t.days_of_week == 0 {
-                        2
-                    } else {
-                        t.days_of_week
-                    })?;
-                }
-                // "At log on of <this user>" works without admin rights;
-                // "any user" needs them.
-                TriggerKind::Logon if !spec.user.is_empty() => trig
-                    .cast::<ILogonTrigger>()?
-                    .SetUserId(&BSTR::from(spec.user.as_str()))?,
-                _ => {}
-            }
-        }
+        save_triggers(&def, &spec.triggers, &spec.user)?;
 
         // Actions: update edited ones first (indexes shift once we remove).
         let ac = def.Actions()?;
@@ -665,5 +873,140 @@ mod tests {
             describe(TriggerKind::Weekly, "2026-12-06T08:30:00", 2, 2 | 32),
             "Every 2 weeks on Mon, Fri at 08:30, from 2026-12-06 08:30"
         );
+    }
+
+    const HIDDEN: &str = "<Repetition><Interval>PT5M</Interval><Duration>PT1H</Duration>\
+        <StopAtDurationEnd>true</StopAtDurationEnd></Repetition>";
+
+    /// Loads `triggers` into a definition, runs `edit` on what the dialog
+    /// would hold, and returns the resulting XML. Nothing is registered.
+    fn edit_triggers(triggers: &str, edit: impl FnOnce(&mut Vec<TriggerSpec>)) -> String {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers>{triggers}</Triggers>
+<Actions><Exec><Command>cmd.exe</Command></Exec></Actions></Task>"#
+        );
+        // SAFETY: COM is initialised on this thread before any use, and every
+        // argument and out-param is a local that outlives its call.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let svc = crate::tasks::connect().expect("Task Scheduler service");
+            let def = svc.NewTask(0).unwrap();
+            def.SetXmlText(&BSTR::from(xml)).unwrap();
+            let mut spec = spec_from_definition(&def, None, "\\", "test").unwrap();
+            edit(&mut spec.triggers);
+            save_triggers(&def, &spec.triggers, "someone").unwrap();
+            let mut out = BSTR::new();
+            def.XmlText(&raw mut out).unwrap();
+            out.display()
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .concat()
+        }
+    }
+
+    fn fields(kind: TriggerKind, start: &str, interval: i16, days_of_week: i16) -> Trigger {
+        Trigger {
+            kind,
+            start: start.into(),
+            interval,
+            days_of_week,
+        }
+    }
+
+    fn has(xml: &str, part: &str) {
+        assert!(
+            xml.contains(&part.replace(char::is_whitespace, "")),
+            "no {part} in {xml}"
+        );
+    }
+
+    #[test]
+    fn edit_same_type_keeps_the_rest() {
+        let t = format!(
+            "<CalendarTrigger>{HIDDEN}<StartBoundary>2026-12-06T19:00:00</StartBoundary>\
+             <Enabled>false</Enabled><RandomDelay>PT30S</RandomDelay>\
+             <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>\
+             <BootTrigger><Delay>PT2M</Delay></BootTrigger>"
+        );
+        let xml = edit_triggers(&t, |v| {
+            assert_eq!(v[0].fields().unwrap().start, "2026-12-06T19:00:00");
+            assert!(v[0].update(fields(TriggerKind::Daily, "2027-01-02T08:15:00", 3, 0)));
+            assert_eq!(
+                v[0].summary(),
+                "Every 3 days at 08:15, from 2027-01-02 08:15 (disabled)"
+            );
+        });
+        has(&xml, HIDDEN);
+        has(&xml, "<StartBoundary>2027-01-02T08:15:00</StartBoundary>");
+        has(&xml, "<DaysInterval>3</DaysInterval>");
+        has(&xml, "<RandomDelay>PT30S</RandomDelay>");
+        has(&xml, "<Enabled>false</Enabled>");
+        has(&xml, "<Delay>PT2M</Delay>");
+        assert_eq!(xml.matches("<CalendarTrigger>").count(), 1);
+    }
+
+    #[test]
+    fn edit_to_another_type_keeps_the_rest() {
+        let t = format!(
+            "<TimeTrigger>{HIDDEN}<StartBoundary>2026-12-06T19:00:00</StartBoundary>\
+             <EndBoundary>2030-01-01T00:00:00</EndBoundary><Enabled>false</Enabled>\
+             <RandomDelay>PT30S</RandomDelay></TimeTrigger><BootTrigger/>"
+        );
+        let xml = edit_triggers(&t, |v| {
+            assert!(v[0].update(fields(
+                TriggerKind::Weekly,
+                "2026-12-06T19:00:00",
+                2,
+                2 | 32
+            )));
+        });
+        assert!(!xml.contains("<TimeTrigger>"), "{xml}");
+        has(&xml, "<BootTrigger");
+        has(&xml, HIDDEN);
+        has(&xml, "<StartBoundary>2026-12-06T19:00:00</StartBoundary>");
+        has(&xml, "<EndBoundary>2030-01-01T00:00:00</EndBoundary>");
+        has(&xml, "<Enabled>false</Enabled>");
+        has(&xml, "<RandomDelay>PT30S</RandomDelay>");
+        has(&xml, "<WeeksInterval>2</WeeksInterval>");
+        has(&xml, "<Monday/>");
+        has(&xml, "<Friday/>");
+    }
+
+    #[test]
+    fn time_zone_offset_survives() {
+        let t = "<TimeTrigger><StartBoundary>2026-12-06T19:00:00Z</StartBoundary></TimeTrigger>";
+        // Another field changes: the start stays as written.
+        let xml = edit_triggers(t, |v| {
+            let start = v[0].fields().unwrap().start.clone();
+            assert!(v[0].update(fields(TriggerKind::Daily, &start, 2, 0)));
+        });
+        has(&xml, "<StartBoundary>2026-12-06T19:00:00Z</StartBoundary>");
+        // The start changes: still written in UTC.
+        let new = boundary_to_local("2026-12-07T06:00:00Z").unwrap().0;
+        let xml = edit_triggers(t, |v| {
+            assert!(v[0].update(fields(TriggerKind::OneTime, &new, 1, 0)));
+        });
+        has(&xml, "<StartBoundary>2026-12-07T06:00:00Z</StartBoundary>");
+    }
+
+    #[test]
+    fn unchanged_and_uneditable_triggers_stay() {
+        let t = "<LogonTrigger><UserId>someone-else</UserId></LogonTrigger>\
+                 <IdleTrigger/><BootTrigger/>";
+        let xml = edit_triggers(t, |v| {
+            // Pressing Update without a change must not reset the user.
+            assert!(v[0].update(fields(TriggerKind::Logon, "2027-01-01T00:00:00", 5, 3)));
+            assert_eq!(v[0].summary(), "At log on of someone-else");
+            assert!(v[1].fields().is_none());
+            assert!(!v[1].update(fields(TriggerKind::Startup, "", 1, 0)));
+            v.remove(2);
+        });
+        has(&xml, "<UserId>someone-else</UserId>");
+        has(&xml, "<IdleTrigger");
+        assert!(!xml.contains("<BootTrigger"), "{xml}");
     }
 }

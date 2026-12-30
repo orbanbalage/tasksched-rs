@@ -30,6 +30,7 @@ const ID_TRIG_LIST: i32 = 310;
 const ID_TRIG_DELETE: i32 = 311;
 const ID_TRIG_KIND: i32 = 312;
 const ID_TRIG_ADD: i32 = 313;
+const ID_TRIG_UPDATE: i32 = 314;
 const ID_ACT_LIST: i32 = 320;
 const ID_ACT_DELETE: i32 = 321;
 const ID_ACT_BROWSE: i32 = 322;
@@ -956,7 +957,7 @@ fn exercise_triggers(cx: &mut Ctx, d: &Dlg) -> Res {
     let page = d.page(1)?;
     let list = need(by_id(page, ID_TRIG_LIST), "no trigger list")?;
     let kind = need(by_id(page, ID_TRIG_KIND), "no trigger kind box")?;
-    let add = need(by_id(page, ID_TRIG_ADD), "no Add trigger button")?;
+    let add = need(by_id(page, ID_TRIG_ADD), "no Add as new button")?;
     let del = need(by_id(page, ID_TRIG_DELETE), "no trigger Delete button")?;
 
     // The drop-down list, open.
@@ -1053,7 +1054,7 @@ fn exercise_triggers(cx: &mut Ctx, d: &Dlg) -> Res {
         cx.rec.finding(
             &d.name,
             "action",
-            &format!("Add trigger: list went from {before} to {after} rows"),
+            &format!("Add as new: list went from {before} to {after} rows"),
             None,
         );
     }
@@ -1074,6 +1075,81 @@ fn exercise_triggers(cx: &mut Ctx, d: &Dlg) -> Res {
     }
     tab_order(cx, d, 1);
     Ok(())
+}
+
+/// Selects the test task's only trigger, checks that the fields show it,
+/// changes them to "every `days` days" and presses Update selected.
+fn edit_trigger(cx: &mut Ctx, d: &Dlg, shown_kind: usize, days: u32) -> Res {
+    d.show(cx, 1);
+    let page = d.page(1)?;
+    let list = need(by_id(page, ID_TRIG_LIST), "no trigger list")?;
+    let kind = need(by_id(page, ID_TRIG_KIND), "no trigger kind box")?;
+    let update = need(by_id(page, ID_TRIG_UPDATE), "no Update selected button")?;
+    let every = need(of_class(page, "Edit").first().copied(), "no recurrence box")?;
+    // SAFETY: plain query.
+    let enabled = || unsafe { IsWindowEnabled(update) }.as_bool();
+    if app::list_selected(list).is_none() && enabled() {
+        cx.rec.finding(
+            &d.name,
+            "action",
+            "Update selected is enabled with no trigger selected",
+            None,
+        );
+    }
+    app::list_click(list, 0);
+    win::sleep(200);
+    if app::combo_selected(kind) != Some(shown_kind) || !enabled() {
+        cx.rec.finding(
+            &d.name,
+            "action",
+            "selecting a trigger does not fill in its fields",
+            None,
+        );
+    }
+    d.check(cx, "trigger-selected", true);
+    // "Daily" is the second type.
+    win::click(kind);
+    win::key(VK_ESCAPE);
+    win::key(VK_HOME);
+    win::key(VK_DOWN);
+    win::sleep(200);
+    set_edit(every, &days.to_string());
+    let before = app::list_count(list);
+    win::click(update);
+    win::sleep(300);
+    let want = format!("Every {days} days at 23:59, from 2099-01-01 23:59");
+    let got = app::list_text(list, 0, 0);
+    if got != want || app::list_count(list) != before {
+        cx.rec.finding(
+            &d.name,
+            "action",
+            &format!("Update selected: the trigger reads \"{got}\", expected \"{want}\""),
+            None,
+        );
+    }
+    d.check(cx, "trigger-updated", true);
+    Ok(())
+}
+
+/// The saved test task has the edited trigger, with the settings the dialog
+/// doesn't show still in it.
+fn check_saved_trigger(cx: &mut Ctx, days: u32) {
+    let xml = cx.fx.task_xml().unwrap_or_default();
+    for part in [
+        format!("<DaysInterval>{days}</DaysInterval>"),
+        "<StartBoundary>2099-01-01T23:59:00</StartBoundary>".into(),
+        "<Interval>PT5M</Interval>".into(),
+        "<Duration>PT1H</Duration>".into(),
+    ] {
+        if !xml.contains(&part) {
+            cx.rec.finding(
+                "properties",
+                "action",
+                &format!("the saved task's trigger has no {part}"),
+                None,
+            );
+        }
+    }
 }
 
 fn exercise_actions(cx: &mut Ctx, d: &Dlg, new: bool) -> Res {
@@ -1304,6 +1380,8 @@ fn properties_dialog(cx: &mut Ctx) -> Res {
     tab_tour(cx, &d);
     exercise_general(cx, &d)?;
     exercise_triggers(cx, &d)?;
+    // One time (the first type) becomes daily.
+    edit_trigger(cx, &d, 0, 3)?;
     exercise_actions(cx, &d, false)?;
     exercise_settings(cx, &d)?;
 
@@ -1333,6 +1411,22 @@ fn properties_dialog(cx: &mut Ctx) -> Res {
             None,
         );
     }
+    check_saved_trigger(cx, 3);
+
+    // Edit the trigger again, this time without changing its type.
+    cx.select_own(TASK)?;
+    cx.menu_command('A', 'P')?;
+    let d = find_dialog(cx, "properties-again")?;
+    edit_trigger(cx, &d, 1, 4)?;
+    press_dialog_button(&d, 1)?;
+    if !cx.wait_gone(d.hwnd, 10) {
+        let msg = message_box(cx, "properties-again-error").unwrap_or_default();
+        win::activate(d.hwnd);
+        win::key(VK_ESCAPE);
+        return Err(format!("OK did not close Properties: {msg}"));
+    }
+    check_saved_trigger(cx, 4);
+
     // Reopen with the Action menu and cancel with the button.
     cx.select_own(TASK)?;
     cx.menu_command('A', 'P')?;

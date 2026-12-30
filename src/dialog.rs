@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
-use crate::definition::{ActionSpec, NewTrigger, TaskSpec, TriggerKind, TriggerSpec, WEEKDAYS};
+use crate::definition::{ActionSpec, TaskSpec, Trigger, TriggerKind, TriggerSpec, WEEKDAYS};
 use crate::util::wide;
 
 /// Hands the edited task to the worker thread to save.
@@ -40,6 +40,7 @@ const ID_TRIG_LIST: u16 = 310;
 const ID_TRIG_DELETE: u16 = 311;
 const ID_TRIG_KIND: u16 = 312;
 const ID_TRIG_ADD: u16 = 313;
+const ID_TRIG_UPDATE: u16 = 314;
 const ID_ACT_LIST: u16 = 320;
 const ID_ACT_DELETE: u16 = 321;
 const ID_ACT_BROWSE: u16 = 322;
@@ -180,8 +181,8 @@ fn fit_column(lv: HWND) {
     }
 }
 
-/// Delete (and, for actions, Update selected) only work on a selected row,
-/// so they are greyed out without one. Uses no dialog state, because list
+/// Delete and Update selected only work on a selected row, so they are greyed
+/// out without one. Uses no dialog state, because list
 /// notifications can arrive while that state is borrowed.
 fn update_list_buttons(lv: HWND) {
     // SAFETY: plain window queries and EnableWindow on our own controls; a
@@ -190,7 +191,7 @@ fn update_list_buttons(lv: HWND) {
         let on = list_selection(lv).is_some();
         let page = GetParent(lv).unwrap_or_default();
         let ids: &[u16] = match GetDlgCtrlID(lv) as u16 {
-            ID_TRIG_LIST => &[ID_TRIG_DELETE],
+            ID_TRIG_LIST => &[ID_TRIG_DELETE, ID_TRIG_UPDATE],
             ID_ACT_LIST => &[ID_ACT_DELETE, ID_ACT_UPDATE],
             _ => &[],
         };
@@ -591,7 +592,7 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
         b.make(
             WINDOW_EX_STYLE::default(),
             w!("BUTTON"),
-            "New trigger",
+            "Trigger",
             BS_GROUPBOX as u32,
             x0,
             gy,
@@ -652,7 +653,14 @@ pub fn open(owner: HWND, spec: TaskSpec, save_tx: SaveSender, font: HFONT) {
         for (i, d) in WEEKDAYS.iter().enumerate() {
             trig_days[i] = b.check(d, x0 + 100 + (i as i32) * 64, gy + 136, 60, 0);
         }
-        b.button("Add trigger", x0 + fw - 136, gy + 178, 120, ID_TRIG_ADD);
+        b.button(
+            "Update selected",
+            x0 + fw - 276,
+            gy + 178,
+            130,
+            ID_TRIG_UPDATE,
+        );
+        b.button("Add as new", x0 + fw - 136, gy + 178, 120, ID_TRIG_ADD);
 
         // Actions
         b.page = 2;
@@ -908,9 +916,23 @@ fn picker_time(h: HWND) -> SYSTEMTIME {
     st
 }
 
-fn add_trigger() {
+fn set_picker(h: HWND, st: &SYSTEMTIME) {
+    // SAFETY: DTM_SETSYSTEMTIME reads one SYSTEMTIME, which outlives the call.
+    unsafe {
+        SendMessageW(
+            h,
+            DTM_SETSYSTEMTIME,
+            Some(WPARAM(GDT_VALID.0 as usize)),
+            Some(LPARAM(std::ptr::from_ref(st) as isize)),
+        );
+    }
+}
+
+/// Reads the trigger fields; `None` (after telling the user) if they don't
+/// make a valid trigger.
+fn trigger_fields() -> Option<Trigger> {
     let kind = selected_kind();
-    let Some((date, time, every, days)) = with_dlg(|d| {
+    let (date, time, every, days_of_week) = with_dlg(|d| {
         let days = d
             .trig_days
             .iter()
@@ -923,27 +945,77 @@ fn add_trigger() {
             text(d.trig_every),
             days,
         )
-    }) else {
+    })?;
+    if kind == TriggerKind::Weekly && days_of_week == 0 {
+        message("Pick at least one day of the week.", MB_ICONWARNING);
+        return None;
+    }
+    Some(Trigger {
+        kind,
+        start: format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            date.wYear, date.wMonth, date.wDay, time.wHour, time.wMinute, time.wSecond
+        ),
+        interval: every.trim().parse::<i16>().unwrap_or(1).max(1),
+        days_of_week,
+    })
+}
+
+fn add_or_update_trigger(update: bool) {
+    let Some(t) = trigger_fields() else {
         return;
     };
-    let start = format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        date.wYear, date.wMonth, date.wDay, time.wHour, time.wMinute, time.wSecond
-    );
-    let interval = every.trim().parse::<i16>().unwrap_or(1).max(1);
-    if kind == TriggerKind::Weekly && days == 0 {
-        message("Pick at least one day of the week.", MB_ICONWARNING);
+    let mut problem = None;
+    with_dlg(|d| {
+        if update {
+            match list_selection(d.trig_list).and_then(|i| d.spec.triggers.get_mut(i)) {
+                Some(old) => {
+                    if !old.update(t) {
+                        problem = Some("This type of trigger can't be edited here.");
+                    }
+                }
+                None => problem = Some("Select the trigger to update first."),
+            }
+        } else {
+            d.spec.triggers.push(TriggerSpec::New(t));
+        }
+    });
+    if let Some(p) = problem {
+        message(p, MB_ICONWARNING);
         return;
     }
-    with_dlg(|d| {
-        d.spec.triggers.push(TriggerSpec::New(NewTrigger {
-            kind,
-            start,
-            interval,
-            days_of_week: days,
-        }))
-    });
     refresh_lists();
+}
+
+/// Fills the fields from the selected trigger, if its type can be edited.
+fn on_trigger_selected() {
+    with_dlg(|d| {
+        let Some(t) = list_selection(d.trig_list)
+            .and_then(|i| d.spec.triggers.get(i))
+            .and_then(TriggerSpec::fields)
+        else {
+            return;
+        };
+        let kind = TriggerKind::ALL.iter().position(|k| *k == t.kind);
+        // SAFETY: CB_SETCURSEL carries only integers.
+        unsafe {
+            SendMessageW(
+                d.trig_kind,
+                CB_SETCURSEL,
+                Some(WPARAM(kind.unwrap_or(0))),
+                None,
+            );
+        }
+        if let Some(st) = crate::util::boundary_fields(&t.start) {
+            set_picker(d.trig_date, &st);
+            set_picker(d.trig_time, &st);
+        }
+        set_text(d.trig_every, &t.interval.to_string());
+        for (i, h) in d.trig_days.iter().enumerate() {
+            set_checked(*h, t.days_of_week & (1 << i) != 0);
+        }
+    });
+    on_kind_changed();
 }
 
 fn delete_selected(trigger: bool) {
@@ -1281,7 +1353,8 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 match id {
                     ID_OK => submit(),
                     ID_CANCEL => close(),
-                    ID_TRIG_ADD => add_trigger(),
+                    ID_TRIG_ADD => add_or_update_trigger(false),
+                    ID_TRIG_UPDATE => add_or_update_trigger(true),
                     ID_TRIG_DELETE => delete_selected(true),
                     ID_TRIG_KIND if code == CBN_SELCHANGE => on_kind_changed(),
                     ID_ACT_DELETE => delete_selected(false),
@@ -1318,7 +1391,13 @@ unsafe extern "system" fn dlgproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         update_list_buttons(hdr.hwndFrom);
                     }
-                    (ID_TRIG_LIST, LVN_ITEMCHANGED) => update_list_buttons(hdr.hwndFrom),
+                    (ID_TRIG_LIST, LVN_ITEMCHANGED) => {
+                        let nm = &*(lparam.0 as *const NMLISTVIEW);
+                        if (nm.uNewState & LVIS_SELECTED.0) != 0 {
+                            on_trigger_selected();
+                        }
+                        update_list_buttons(hdr.hwndFrom);
+                    }
                     _ => {}
                 }
                 LRESULT(0)
