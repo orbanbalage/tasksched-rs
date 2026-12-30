@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app;
-use crate::fixture::{self, CREATED, Fixture, IMPORTED, TASK};
+use crate::fixture::{self, CREATED, Fixture, IMPORTED, RUN_AS, TASK};
 use crate::record::{Rec, diff_masked};
 use crate::win::{self, Shot, Win};
 
@@ -37,6 +37,8 @@ const ID_ACT_BROWSE: i32 = 322;
 const ID_ACT_ADD: i32 = 323;
 const ID_ACT_UPDATE: i32 = 324;
 const ID_LIMIT: i32 = 330;
+const ID_ACCOUNT: i32 = 340;
+const ID_LOGON: i32 = 341;
 const IDYES: i32 = 6;
 
 type Res = Result<(), String>;
@@ -209,7 +211,7 @@ fn attach(rec: Rec, fx: Fixture, pid: u32, main: HWND, quick: bool) -> Ctx {
 
 fn run_all(cx: &mut Ctx) {
     type Step = fn(&mut Ctx) -> Res;
-    let steps: [(&str, Step); 11] = [
+    let steps: [(&str, Step); 12] = [
         ("main window", main_window),
         ("resizing", resizing),
         ("menus", menus),
@@ -219,6 +221,7 @@ fn run_all(cx: &mut Ctx) {
         ("Create Task dialog", create_dialog),
         ("Properties dialog", properties_dialog),
         ("XML export and import", xml_export_import),
+        ("run as another account", run_as),
         ("delete through the UI", delete_created),
         ("exit", exit_app),
     ];
@@ -1589,8 +1592,261 @@ fn xml_export_import(cx: &mut Ctx) -> Res {
     Ok(())
 }
 
+/// The "Run as" fields of the General tab.
+struct RunAsFields {
+    account: HWND,
+    logon: HWND,
+    password: HWND,
+}
+
+fn run_as_fields(d: &Dlg) -> Result<RunAsFields, String> {
+    let page = d.page(0)?;
+    let combo = need(by_id(page, ID_ACCOUNT), "no Run as box")?;
+    Ok(RunAsFields {
+        account: need(of_class(combo, "Edit").first().copied(), "no account field")?,
+        logon: need(by_id(page, ID_LOGON), "no When box")?,
+        password: need(
+            win::children(page)
+                .iter()
+                // ES_PASSWORD
+                .find(|w| w.class.eq_ignore_ascii_case("Edit") && w.style & 0x20 != 0)
+                .map(|w| w.hwnd),
+            "no password box",
+        )?,
+    })
+}
+
+impl RunAsFields {
+    /// Types the account and picks the `when`-th item with the keyboard, then
+    /// checks which fields that leaves usable.
+    fn fill(
+        &self,
+        cx: &mut Ctx,
+        d: &Dlg,
+        account: &str,
+        when: Option<usize>,
+        wants_password: bool,
+    ) {
+        set_edit(self.account, account);
+        if let Some(n) = when {
+            win::click(self.logon);
+            win::key(VK_ESCAPE);
+            win::key(VK_HOME);
+            for _ in 0..n {
+                win::key(VK_DOWN);
+            }
+        }
+        win::sleep(200);
+        // SAFETY: plain queries.
+        let (logon, password) = unsafe {
+            (
+                IsWindowEnabled(self.logon).as_bool(),
+                IsWindowEnabled(self.password).as_bool(),
+            )
+        };
+        if logon != when.is_some() || password != wants_password {
+            cx.rec.finding(
+                &d.name,
+                "action",
+                &format!(
+                    "{account}, choice {when:?}: When is {}, Password is {}",
+                    if logon { "enabled" } else { "greyed out" },
+                    if password { "enabled" } else { "greyed out" },
+                ),
+                None,
+            );
+        }
+        if when.is_some() && app::combo_selected(self.logon) != when {
+            cx.rec.finding(
+                &d.name,
+                "keyboard",
+                &format!("arrow keys did not pick choice {when:?} of When"),
+                None,
+            );
+        }
+    }
+}
+
+/// Presses OK or Create and waits for the task to be saved.
+fn save_dialog(cx: &mut Ctx, d: &Dlg, state: &str) -> Res {
+    press_dialog_button(d, 1)?;
+    if cx.wait_gone(d.hwnd, 10) {
+        return Ok(());
+    }
+    let msg = message_box(cx, state).unwrap_or_default();
+    // A warning after a save closes the dialog by itself.
+    if cx.wait_gone(d.hwnd, 2) {
+        cx.rec.say(&format!("{state} says: {msg}"));
+        return Ok(());
+    }
+    win::activate(d.hwnd);
+    win::key(VK_ESCAPE);
+    Err(format!("{state}: the dialog stayed open: {msg}"))
+}
+
+fn expect_xml(cx: &mut Ctx, state: &str, parts: &[&str]) {
+    let xml = cx.fx.xml_of(RUN_AS).unwrap_or_default();
+    for p in parts {
+        if !xml.contains(p) {
+            cx.rec
+                .finding(state, "action", &format!("the saved task has no {p}"), None);
+        }
+    }
+}
+
+/// Every choice of account and when, and, in the sandbox, saving a task for a
+/// throwaway account and then for SYSTEM.
+fn run_as(cx: &mut Ctx) -> Res {
+    cx.select_test_folder()?;
+    cx.front();
+    win::key_with(&[VK_CONTROL], vk('N'));
+    let d = find_dialog(cx, "run-as")?;
+    let f = run_as_fields(&d)?;
+    let own = win::text_of(f.account);
+
+    // Both drop-down lists, open. Esc closes the list and not the dialog.
+    for (id, what) in [(ID_ACCOUNT, "accounts"), (ID_LOGON, "when")] {
+        let cb = need(by_id(d.page(0)?, id), "no drop-down box")?;
+        let r = win::rect_of(cb);
+        win::click_at(r.right - 8, (r.top + r.bottom) / 2);
+        if let Some(lb) = cx.wait_window("ComboLBox", 2) {
+            win::sleep(200);
+            let r = union(win::frame_of(d.hwnd), win::rect_of(lb));
+            cx.rec.snap_rect(&format!("run-as-{what}-open"), r);
+        } else {
+            cx.rec
+                .finding("run-as", "click", &format!("{what}: no list opens"), None);
+        }
+        win::key(VK_ESCAPE);
+        win::sleep(200);
+        if !win::alive(d.hwnd) {
+            return Err("Esc in an open drop-down closed the whole dialog".into());
+        }
+    }
+
+    // Picking SYSTEM from the list with the keyboard counts like typing it.
+    win::click(f.account);
+    win::key(VK_DOWN);
+    win::key(VK_DOWN);
+    win::sleep(200);
+    let picked = win::text_of(f.account);
+    // SAFETY: plain query.
+    if picked == own || unsafe { IsWindowEnabled(f.logon) }.as_bool() {
+        cx.rec.finding(
+            "run-as",
+            "keyboard",
+            &format!("picking \"{picked}\" from the account list has no effect"),
+            None,
+        );
+    }
+
+    f.fill(cx, &d, "SYSTEM", None, false);
+    d.check(cx, "system", true);
+    f.fill(cx, &d, "NETWORK SERVICE", None, false);
+    d.check(cx, "network-service", true);
+    f.fill(cx, &d, &own, Some(0), false);
+    d.check(cx, "logged-on", true);
+    f.fill(cx, &d, &own, Some(2), false);
+    d.check(cx, "no-password", true);
+    f.fill(cx, &d, &own, Some(1), true);
+    d.check(cx, "with-password", true);
+
+    // A name and an action, so that only the password is missing.
+    let name_box = need(of_class(d.page(0)?, "Edit").first().copied(), "no name box")?;
+    set_edit(name_box, RUN_AS);
+    d.show(cx, 2);
+    let page = d.page(2)?;
+    let path = need(of_class(page, "Edit").first().copied(), "no program box")?;
+    set_edit(path, "cmd.exe");
+    win::click(need(by_id(page, ID_ACT_ADD), "no Add as new button")?);
+    d.show(cx, 0);
+    press_dialog_button(&d, 1)?;
+    match message_box(cx, "run-as-no-password-message") {
+        Some(t) if t.contains("password") => {}
+        t => cx.rec.finding(
+            "run-as",
+            "action",
+            &format!("Create without the password says {t:?}"),
+            None,
+        ),
+    }
+
+    if !std::env::args().any(|a| a == crate::sandbox::THROWAWAY_ACCOUNT) {
+        cx.rec
+            .say("Saving for another account is only tested in the sandbox.");
+        win::activate(d.hwnd);
+        win::key(VK_ESCAPE);
+        return if cx.wait_gone(d.hwnd, 3) {
+            Ok(())
+        } else {
+            Err("Esc did not close Create Task".into())
+        };
+    }
+
+    // The sandbox and this account are gone after the run.
+    let (user, password) = ("uitest-user", "Uitest-throwaway-1");
+    let made = Command::new("net")
+        .args(["user", user, password, "/add"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !made {
+        win::activate(d.hwnd);
+        win::key(VK_ESCAPE);
+        return Err("could not make the throwaway account".into());
+    }
+
+    // Wrong password: refused, and the dialog keeps everything.
+    f.fill(cx, &d, user, Some(1), true);
+    set_edit(f.password, "not-the-password");
+    press_dialog_button(&d, 1)?;
+    match message_box(cx, "run-as-wrong-password-message") {
+        Some(t) => cx.rec.say(&format!("A wrong password says: {t}")),
+        None => cx
+            .rec
+            .finding("run-as", "action", "a wrong password gave no message", None),
+    }
+    if !win::alive(d.hwnd) {
+        return Err("the dialog closed after a wrong password".into());
+    }
+    set_edit(f.password, password);
+    d.check(cx, "ready", true);
+    save_dialog(cx, &d, "run-as-create")?;
+    expect_xml(
+        cx,
+        "run-as-create",
+        &["<LogonType>Password</LogonType>", "<UserId>"],
+    );
+
+    // Properties shows it, and changes it to SYSTEM.
+    cx.front();
+    win::key(VK_F5);
+    need(
+        win::wait_for(secs(10), || app::list_find(cx.tasks, RUN_AS)),
+        "the new task isn't listed",
+    )?;
+    cx.select_own(RUN_AS)?;
+    cx.menu_command('A', 'P')?;
+    let d = find_dialog(cx, "run-as-properties")?;
+    let f = run_as_fields(&d)?;
+    d.check(cx, "opened", true);
+    let shown = win::text_of(f.account);
+    if !shown.to_lowercase().ends_with(user) || app::combo_selected(f.logon) != Some(1) {
+        cx.rec.finding(
+            "run-as-properties",
+            "action",
+            &format!("Properties shows \"{shown}\" and not the saved account"),
+            None,
+        );
+    }
+    f.fill(cx, &d, "SYSTEM", None, false);
+    save_dialog(cx, &d, "run-as-system")?;
+    expect_xml(cx, "run-as-system", &["<UserId>S-1-5-18</UserId>"]);
+    cx.check_main("after-run-as", true);
+    Ok(())
+}
+
 fn delete_created(cx: &mut Ctx) -> Res {
-    for name in [CREATED, IMPORTED, TASK] {
+    for name in [CREATED, IMPORTED, RUN_AS, TASK] {
         if app::list_find(cx.tasks, name).is_none() {
             continue;
         }

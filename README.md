@@ -61,7 +61,7 @@ wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 - **Your existing tasks.** It talks to the Task Scheduler service built into Windows, so there is nothing to migrate and you can switch back any time.
 - **History you can use.** Pick a task to see its events, or a folder to see everyone's. Filter by date, event ID, level or category as you type.
 - **Run, end, enable, disable, delete.** From the menu, a right-click or the keyboard.
-- **Create and edit tasks.** General, Triggers, Actions and Settings tabs. Whatever the dialog doesn't show, such as repetition or network conditions, is kept as it was.
+- **Create and edit tasks.** General, Triggers, Actions and Settings tabs. Run a task as any account, also while nobody is logged on. Whatever the dialog doesn't show, such as repetition or network conditions, is kept as it was.
 - **Import and export.** The same XML format as `taskschd.msc` and `schtasks /xml`.
 - **Always current.** Tasks and History refresh every 5 seconds without losing your place.
 
@@ -78,7 +78,7 @@ wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
 | Filter History as you type | ✅ | ❌ |
 | Change an existing trigger | ✅ | ✅ |
 | Add or change monthly, on-event and on-idle triggers | ❌ existing ones are kept | ✅ |
-| Change the account a task runs as | ❌ | ✅ |
+| Change the account a task runs as | ✅ | ✅ |
 | Full text of a History event | ❌ | ✅ |
 | Other computers | ❌ | ✅ |
 

@@ -16,6 +16,8 @@ pub const TASK: &str = "UITest throwaway";
 pub const CREATED: &str = "UITest created";
 /// The task the test imports from an exported XML file.
 pub const IMPORTED: &str = "UITest imported";
+/// The task the test makes for other accounts.
+pub const RUN_AS: &str = "UITest run as";
 
 /// Where the test's tasks live: `\TaskschedUITest`, or the root folder if
 /// this account may not create folders there.
@@ -98,14 +100,18 @@ impl Fixture {
 
     /// True if `name` is a task this test is allowed to change.
     pub fn owns(name: &str) -> bool {
-        name == TASK || name == CREATED || name == IMPORTED
+        name == TASK || name == CREATED || name == IMPORTED || name == RUN_AS
     }
 
     /// The test task's current XML, as the service has it.
     pub fn task_xml(&self) -> Option<String> {
+        self.xml_of(TASK)
+    }
+
+    pub fn xml_of(&self, name: &str) -> Option<String> {
         let folder = folder_obj(&connect().ok()?, &self.folder)?;
         // SAFETY: `folder` is live and the BSTR outlives the call.
-        let xml = unsafe { folder.GetTask(&BSTR::from(TASK)).ok()?.Xml().ok()? };
+        let xml = unsafe { folder.GetTask(&BSTR::from(name)).ok()?.Xml().ok()? };
         Some(xml.display().to_string())
     }
 
@@ -134,7 +140,7 @@ pub fn leftovers() -> bool {
         return true;
     }
     folder_obj(&svc, "\\").is_some_and(|f| {
-        [TASK, CREATED, IMPORTED]
+        [TASK, CREATED, IMPORTED, RUN_AS]
             .iter()
             // SAFETY: `f` is a live folder and the BSTR outlives the call.
             .any(|n| unsafe { f.GetTask(&BSTR::from(*n)) }.is_ok())
@@ -146,7 +152,7 @@ pub fn leftovers() -> bool {
 fn remove_all(svc: &ITaskService) {
     for folder in [format!("\\{FOLDER}"), "\\".to_string()] {
         if let Some(f) = folder_obj(svc, &folder) {
-            for name in [TASK, CREATED, IMPORTED] {
+            for name in [TASK, CREATED, IMPORTED, RUN_AS] {
                 // SAFETY: `f` is live; stopping first lets the delete succeed.
                 unsafe {
                     if let Ok(t) = f.GetTask(&BSTR::from(name)) {
